@@ -1,0 +1,6 @@
+{
+  "name": "Soạn Đề Ngữ Văn THPT (KNTT)",
+  "description": "Ứng dụng tạo ma trận, bản đặc tả, đề kiểm tra, đáp án hướng dẫn chấm và Rubric môn Ngữ văn THPT theo cấu trúc mới nhất của Bộ GD&ĐT (bộ SGK Kết nối tri thức với cuộc sống) tích hợp xuất file Word chuẩn Nghị định 30.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
