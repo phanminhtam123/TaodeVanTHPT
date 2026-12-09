@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookmarkPlus,
   Check,
   ChevronDown,
   Download,
@@ -36,14 +37,18 @@ import {
 import {
   countVietnameseWords,
   deleteExamFromStorage,
+  exportSavedExamsAsJson,
+  importExamsToStorage,
+  loadActiveDraft,
   loadSavedExams,
+  saveActiveDraft,
   saveExamToStorage,
 } from './utils/wordCount';
 
 type LeftMode = 'generate' | 'edit' | 'library';
 
 export default function App() {
-  const [exam, setExam] = useState<ExamDocument>(SAMPLE_EXAM_DE_54);
+  const [exam, setExam] = useState<ExamDocument>(() => loadActiveDraft() ?? SAMPLE_EXAM_DE_54);
   const [leftMode, setLeftMode] = useState<LeftMode>('generate');
   const [activeSection, setActiveSection] = useState<DocSectionView>('all');
   const [showRedGuides, setShowRedGuides] = useState<boolean>(false);
@@ -58,6 +63,10 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    saveActiveDraft(exam);
+  }, [exam]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -671,6 +680,18 @@ export default function App() {
                   }}
                   onDeleteExam={handleDeleteExam}
                   onLoadSampleDe54={handleLoadSampleDe54}
+                  onExportJsonBackup={() => {
+                    exportSavedExamsAsJson(savedExams, exam);
+                    showToast('Đã xuất tệp sao lưu kho đề (.json) về máy.');
+                  }}
+                  onImportJsonBackup={(incoming) => {
+                    const merged = importExamsToStorage(incoming);
+                    setSavedExams(merged);
+                    if (incoming[0]) {
+                      setExam(incoming[0]);
+                    }
+                    showToast(`Đã nhập và lưu trữ ${incoming.length} bộ đề vào Kho.`);
+                  }}
                 />
               )}
             </div>
@@ -700,7 +721,16 @@ export default function App() {
             </div>
 
             {/* Utility Controls */}
-            <div className="flex flex-wrap items-center gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <button
+                type="button"
+                onClick={handleSaveCurrent}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#161C24] bg-[#161C24] px-3 py-1.5 font-semibold text-white transition-colors hover:bg-[#2C3644] whitespace-nowrap"
+              >
+                <BookmarkPlus className="h-3.5 w-3.5" />
+                <span>Lưu trữ đề</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setShowRedGuides((v) => !v)}
