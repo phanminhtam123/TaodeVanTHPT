@@ -43,6 +43,7 @@ export default function App() {
   const [savedExams, setSavedExams] = useState<ExamDocument[]>(() => loadSavedExams());
 
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [generationStage, setGenerationStage] = useState<string>('');
   const [regeneratingTarget, setRegeneratingTarget] = useState<RegenerateTarget | null>(null);
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
@@ -68,6 +69,100 @@ export default function App() {
     }, 3500);
   };
 
+  /** Reads either streaming NDJSON progress lines or a standard JSON response safely */
+  async function readApiStreamOrJson<T>(
+    response: Response,
+    onProgress?: (stage: string) => void
+  ): Promise<T> {
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+
+    if (!response.ok && !contentType.includes('ndjson')) {
+      const text = await response.text();
+      try {
+        const parsedErr = JSON.parse(text);
+        throw new Error(parsedErr?.error || `Lỗi máy chủ (${response.status}).`);
+      } catch {
+        throw new Error(
+          `Kết nối máy chủ bị gián đoạn (${response.status}). Vui lòng thử bấm tạo đề lại.`
+        );
+      }
+    }
+
+    if (contentType.includes('ndjson') && response.body) {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let finalData: T | null = null;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          let msg: { type?: string; stage?: string; data?: T; error?: string };
+          try {
+            msg = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (msg.type === 'progress' && msg.stage && onProgress) {
+            onProgress(msg.stage);
+          } else if (msg.type === 'error') {
+            throw new Error(msg.error || 'Không thể tạo nội dung đề thi lúc này.');
+          } else if (msg.type === 'result' && msg.data !== undefined) {
+            finalData = msg.data;
+          }
+        }
+      }
+
+      if (buffer.trim()) {
+        try {
+          const msg = JSON.parse(buffer.trim()) as {
+            type?: string;
+            data?: T;
+            error?: string;
+          };
+          if (msg.type === 'error') {
+            throw new Error(msg.error || 'Không thể tạo nội dung đề thi lúc này.');
+          }
+          if (msg.type === 'result' && msg.data !== undefined) {
+            finalData = msg.data;
+          }
+        } catch (e) {
+          if (e instanceof Error && !e.message.includes('JSON')) {
+            throw e;
+          }
+        }
+      }
+
+      if (finalData === null) {
+        throw new Error('Luồng phản hồi bị ngắt trước khi hoàn tất. Vui lòng thử lại.');
+      }
+      return finalData;
+    }
+
+    const rawText = await response.text();
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed?.error) {
+        throw new Error(parsed.error);
+      }
+      return parsed.data as T;
+    } catch (e) {
+      if (e instanceof Error && !e.message.includes('JSON')) {
+        throw e;
+      }
+      throw new Error(
+        'Máy chủ trả về phản hồi không đúng định dạng (có thể do quá thời gian chờ). Vui lòng thử lại.'
+      );
+    }
+  }
+
   const passageWordCount = useMemo(
     () => countVietnameseWords(exam.reading.passageParagraphs),
     [exam.reading.passageParagraphs]
@@ -89,6 +184,7 @@ export default function App() {
 
   const handleGenerate = async (req: GenerateExamRequest) => {
     setIsGenerating(true);
+    setGenerationStage('Đang khởi tạo cấu trúc đề chuẩn Bộ GD&ĐT...');
     setErrorMessage(null);
     const genre = getGenreById(req.genreId);
     const nextSpec = buildSpecFromSelection(genre, req.writingPairing);
@@ -112,12 +208,11 @@ export default function App() {
         }),
       });
 
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload?.error || 'Không thể tạo đề thi lúc này.');
-      }
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const generated = await readApiStreamOrJson<any>(response, (stage) =>
+        setGenerationStage(stage)
+      );
 
-      const generated = payload.data;
       const normalizedQuestions = (generated.questions || []).slice(0, 5).map(
         (
           q: {
@@ -193,11 +288,13 @@ export default function App() {
       );
     } finally {
       setIsGenerating(false);
+      setGenerationStage('');
     }
   };
 
   const handleRegenerateSection = async (target: RegenerateTarget) => {
     setRegeneratingTarget(target);
+    setGenerationStage('Đang biên soạn lại nội dung mục được chọn...');
     setErrorMessage(null);
     const genre = getGenreById(exam.genreId);
 
@@ -219,12 +316,8 @@ export default function App() {
         }),
       });
 
-      const payload = await response.json();
-      if (!response.ok) {
-        throw new Error(payload?.error || 'Không thể tạo lại mục này.');
-      }
-
-      const data = payload.data;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const data = await readApiStreamOrJson<any>(response, (stage) => setGenerationStage(stage));
       if (target === 'reading') {
         const normalizedQuestions = (data.questions || []).slice(0, 5).map(
           (
@@ -299,6 +392,7 @@ export default function App() {
       setLeftMode('generate');
     } finally {
       setRegeneratingTarget(null);
+      setGenerationStage('');
     }
   };
 
@@ -610,9 +704,10 @@ export default function App() {
             <div className="no-print mb-5 flex items-center gap-3 rounded-lg border border-[#E2E6EC] bg-white px-4 py-3 text-xs text-[#334155]">
               <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#9B1C2E]" />
               <span>
-                {isGenerating
-                  ? 'Hệ thống đang tuyển chọn ngữ liệu ngoài SGK và biên soạn trọn bộ 5 phần (Ma trận, Đặc tả, Đề kiểm tra, Đáp án, Rubric)...'
-                  : 'Đang biên soạn lại nội dung mục được chọn theo đúng khung chuẩn Bộ GD&ĐT...'}
+                {generationStage ||
+                  (isGenerating
+                    ? 'Hệ thống đang tuyển chọn ngữ liệu ngoài SGK và biên soạn trọn bộ 5 phần (Ma trận, Đặc tả, Đề kiểm tra, Đáp án, Rubric)...'
+                    : 'Đang biên soạn lại nội dung mục được chọn theo đúng khung chuẩn Bộ GD&ĐT...')}
               </span>
             </div>
           )}
