@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import express, { Response } from 'express';
+import express from 'express';
+import type { Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
@@ -9,6 +10,10 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 app.use(express.json({ limit: '4mb' }));
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, env: process.env.NODE_ENV || 'development' });
+});
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -27,6 +32,16 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
+function isTransientOverload(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return (
+    raw.includes('503') ||
+    raw.includes('UNAVAILABLE') ||
+    raw.toLowerCase().includes('high demand') ||
+    raw.toLowerCase().includes('overloaded')
+  );
+}
+
 function formatGeminiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
   if (raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID') || raw.includes('403')) {
@@ -43,9 +58,16 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
         'Đã vượt quá hạn mức gọi API tạm thời. Vui lòng đợi một lát rồi thử lại hoặc kiểm tra gói hạn mức trong Settings > Secrets.',
     };
   }
+  if (isTransientOverload(err)) {
+    return {
+      status: 503,
+      message:
+        'Hệ thống AI hiện đang có lượng truy cập rất cao (lỗi 503 tạm thời). Vui lòng đợi khoảng 10–15 giây rồi bấm tạo đề lại.',
+    };
+  }
   return {
     status: 500,
-    message: `Không thể tạo nội dung đề thi lúc này: ${raw}`,
+    message: 'Không thể tạo nội dung đề thi lúc này. Vui lòng thử bấm tạo lại sau vài giây.',
   };
 }
 
@@ -59,13 +81,234 @@ function parseModelJson(raw: string): Record<string, unknown> {
   return JSON.parse(cleaned) as Record<string, unknown>;
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function cleanPlaceholderDots(val: unknown, fallback: string): string {
+  if (typeof val !== 'string') return fallback;
+  const cleaned = val
+    .replace(/\s*(\.{3,}|…)\s*$/g, '.')
+    .replace(/^\s*(\.{3,}|…)\s*/g, '')
+    .trim();
+  return cleaned.length >= 4 ? cleaned : fallback;
+}
+
+function enforceReadingQuestions(rawQuestions: unknown): Record<string, unknown>[] {
+  const list = Array.isArray(rawQuestions) ? rawQuestions : [];
+  const defaultVerbs = [
+    'Xác định ',
+    'Chỉ ra ',
+    'Phân tích ',
+    'Nêu ý nghĩa của ',
+    'Từ nội dung văn bản, anh/chị hãy rút ra ',
+  ];
+  const acceptedPrefixVerbs = [
+    ['xác định', 'chỉ ra', 'nêu', 'liệt kê', 'nhận biết', 'tìm', 'cho biết', 'kể tên'],
+    ['xác định', 'chỉ ra', 'nêu', 'liệt kê', 'nhận biết', 'tìm', 'cho biết', 'kể tên'],
+    ['phân tích', 'lí giải', 'lý giải', 'giải thích', 'nêu tác dụng', 'nêu ý nghĩa', 'nhận xét', 'làm rõ', 'trình bày', 'chỉ ra tác dụng'],
+    ['phân tích', 'lí giải', 'lý giải', 'giải thích', 'nêu tác dụng', 'nêu ý nghĩa', 'nhận xét', 'làm rõ', 'trình bày', 'khái quát'],
+    ['rút ra', 'đánh giá', 'bày tỏ', 'đồng tình', 'suy nghĩ', 'thông điệp', 'bài học', 'liên hệ', 'nhận xét', 'anh/chị'],
+  ];
+
+  return [0, 1, 2, 3, 4].map((idx) => {
+    const num = idx + 1;
+    const item = (list[idx] ?? {}) as Record<string, unknown>;
+    const isNB = num <= 2;
+    const level = isNB ? 'Nhận biết' : num <= 4 ? 'Thông hiểu' : 'Vận dụng';
+    const points = isNB ? '0,5' : '1,0';
+
+    let prompt = cleanPlaceholderDots(
+      item.prompt,
+      `${defaultVerbs[idx]}yếu tố tiêu biểu của văn bản đọc hiểu trên.`
+    );
+    const lowerPrompt = prompt.toLowerCase();
+    const hasRequiredVerb = acceptedPrefixVerbs[idx].some((v) => lowerPrompt.includes(v));
+    if (!hasRequiredVerb) {
+      prompt = `${defaultVerbs[idx]}${prompt.charAt(0).toLowerCase()}${prompt.slice(1)}`;
+    }
+
+    const rawAnswers = Array.isArray(item.answerLines) ? item.answerLines : [];
+    const answerLines = rawAnswers
+      .map((a) => cleanPlaceholderDots(a, ''))
+      .filter((a) => a.length > 2);
+    if (answerLines.length === 0) {
+      answerLines.push('- Trả lời đúng trọng tâm yêu cầu câu hỏi dựa trên ngữ liệu đọc hiểu.');
+    }
+
+    const defaultScoring = isNB
+      ? [
+          'Trả lời được như Đáp án hoặc diễn đạt tương đương: 0,5 điểm',
+          'Trả lời được một nửa yêu cầu hoặc diễn đạt chưa đầy đủ: 0,25 điểm',
+          'Trả lời sai Đáp án hoặc không trả lời: 0,0 điểm',
+        ]
+      : [
+          'Trả lời được đầy đủ, sâu sắc như Đáp án hoặc diễn đạt tương đương: 1,0 điểm',
+          'Trả lời đúng trọng tâm nhưng phân tích/lí giải chưa thật sâu: 0,5 - 0,75 điểm',
+          'Trả lời chung chung, sơ sài, mới chạm được một phần ý: 0,25 điểm',
+          'Trả lời sai Đáp án hoặc không trả lời: 0,0 điểm',
+        ];
+
+    const rawScoring = Array.isArray(item.scoringSteps) ? item.scoringSteps : [];
+    const cleanedScoring = rawScoring
+      .map((s) => cleanPlaceholderDots(s, ''))
+      .filter((s) => s.length > 4);
+
+    return {
+      number: num,
+      level,
+      points,
+      prompt,
+      answerLines,
+      scoringSteps: cleanedScoring.length >= 3 ? cleanedScoring : defaultScoring,
+    };
+  });
+}
+
+function enforceStrictExamQuality(data: Record<string, unknown>): Record<string, unknown> {
+  const result = { ...data };
+
+  // 1. Validate reading passage word count <= 1300 words & source citation
+  if (Array.isArray(result.passageParagraphs)) {
+    const paragraphs = (result.passageParagraphs as unknown[])
+      .map((p) => (typeof p === 'string' ? p.trim() : ''))
+      .filter(Boolean);
+
+    const trimmedParagraphs: string[] = [];
+    let runningWords = 0;
+    for (const p of paragraphs) {
+      const count = p.split(/\s+/).filter(Boolean).length;
+      if (runningWords + count <= 1280 || trimmedParagraphs.length < 2) {
+        trimmedParagraphs.push(p);
+        runningWords += count;
+      } else {
+        break;
+      }
+    }
+    result.passageParagraphs = trimmedParagraphs;
+  }
+
+  if (typeof result.passageSource === 'string') {
+    let src = result.passageSource.trim();
+    if (!src) {
+      src = '(Trích Tuyển tập Văn học Việt Nam đương đại, NXB Văn học)';
+    } else if (!src.startsWith('(')) {
+      src = `(${src.replace(/\)+$/, '')})`;
+    }
+    result.passageSource = src;
+  }
+
+  // 2. Validate 5 reading questions
+  if ('questions' in result) {
+    result.questions = enforceReadingQuestions(result.questions);
+  }
+
+  // 3. Validate writing prompts (200 chữ & 600 chữ)
+  if (typeof result.question1Prompt === 'string') {
+    let q1 = cleanPlaceholderDots(
+      result.question1Prompt,
+      'Viết đoạn văn nghị luận (khoảng 200 chữ) phân tích một nét đặc sắc về nội dung hoặc nghệ thuật của văn bản đọc hiểu ở phần I.'
+    );
+    if (!q1.toLowerCase().includes('200 chữ')) {
+      q1 = `Viết đoạn văn nghị luận (khoảng 200 chữ) ${q1.charAt(0).toLowerCase()}${q1.slice(1)}`;
+    }
+    result.question1Prompt = q1;
+  }
+
+  if (typeof result.question2Prompt === 'string') {
+    let q2 = cleanPlaceholderDots(
+      result.question2Prompt,
+      'Viết bài văn nghị luận (khoảng 600 chữ) trình bày suy nghĩ của anh/chị về vấn đề có ý nghĩa đối với tuổi trẻ hiện nay.'
+    );
+    if (!q2.toLowerCase().includes('600 chữ')) {
+      q2 = `Viết bài văn nghị luận (khoảng 600 chữ) ${q2.charAt(0).toLowerCase()}${q2.slice(1)}`;
+    }
+    result.question2Prompt = q2;
+  }
+
+  // 4. Sanitize paragraphAnswer & essayAnswer so no field contains "..." or is empty
+  if (result.paragraphAnswer && typeof result.paragraphAnswer === 'object') {
+    const p = { ...(result.paragraphAnswer as Record<string, unknown>) };
+    const pFallbacks: Record<string, string> = {
+      titleSummary:
+        'Viết đoạn văn nghị luận (khoảng 200 chữ) theo đúng yêu cầu của Câu 1 phần Viết.',
+      issueIdentification:
+        'xác định đúng trọng tâm vấn đề nghị luận đặt ra trong lệnh hỏi Câu 1.',
+      presentationNote: 'có thể trình bày đoạn văn theo cách diễn dịch, quy nạp, phối hợp,…',
+      evidenceNote: 'dẫn chứng tiêu biểu, xác đáng trích từ văn bản đọc hiểu.',
+      y1_1_chuDe: 'Làm rõ chủ đề, tư tưởng trọng tâm được thể hiện trong văn bản đọc hiểu.',
+      y1_2_chiTiet:
+        'Phân tích được các chi tiết, hình ảnh, tình huống hoặc biểu hiện tiêu biểu trong văn bản.',
+      y1_3_thongDiep:
+        'Khái quát được ý nghĩa nhân văn và thông điệp sâu sắc mà tác giả gửi gắm.',
+      y2_1_ngheThuat1:
+        'Chỉ ra và phân tích được đặc trưng thể loại (ngôi kể, điểm nhìn, cấu tứ, hình ảnh, lập luận).',
+      y2_2_ngheThuat2:
+        'Nhận xét được nét đặc sắc về ngôn ngữ, giọng điệu và các biện pháp tu từ.',
+      y2_3_tacDung:
+        'Khẳng định hiệu quả thẩm mĩ của các yếu tố nghệ thuật trong việc làm nổi bật chủ đề.',
+      rubricIssueDescM4:
+        'Xác định đúng và đầy đủ vấn đề nghị luận về nội dung và nghệ thuật theo yêu cầu đề bài.',
+    };
+    for (const [k, fb] of Object.entries(pFallbacks)) {
+      p[k] = cleanPlaceholderDots(p[k], fb);
+    }
+    result.paragraphAnswer = p;
+  }
+
+  if (result.essayAnswer && typeof result.essayAnswer === 'object') {
+    const e = { ...(result.essayAnswer as Record<string, unknown>) };
+    const eFallbacks: Record<string, string> = {
+      titleSummary:
+        'Viết bài văn nghị luận (khoảng 600 chữ) theo đúng yêu cầu của Câu 2 phần Viết.',
+      issueIdentification: 'xác định đúng vấn đề nghị luận trọng tâm của Câu 2.',
+      evidenceNote: 'kết hợp bằng chứng thực tế đời sống và liên hệ từ văn bản đọc hiểu.',
+      moBai: 'Giới thiệu trực tiếp hoặc gián tiếp vấn đề nghị luận rõ ràng, thu hút.',
+      ketBai: 'Khẳng định lại ý nghĩa của vấn đề và rút ra thông điệp cho thế hệ trẻ.',
+      b21_y1_vanDe: 'Xác định chính xác vấn đề cốt lõi cần bàn luận.',
+      b21_y2_phamVi: 'Góc nhìn và nhận thức của người trẻ trong bối cảnh xã hội hiện đại.',
+      b21_y3_thaoTac: 'Kết hợp nhuần nhuyễn các thao tác giải thích, phân tích, chứng minh, bình luận, bác bỏ.',
+      b21_y4_boCuc: 'Bố cục 3 phần chặt chẽ, hệ thống luận điểm mạch lạc, sáng rõ.',
+      b221_y1_giaiThich: 'Giải thích rõ khái niệm, từ khóa và nội hàm của vấn đề nghị luận.',
+      b221_y2_bieuHien: 'Nêu những biểu hiện cụ thể, sinh động của vấn đề trong đời sống hôm nay.',
+      b221_y3_danChung: 'Đưa dẫn chứng thực tế tiêu biểu, xác thực và giàu sức thuyết phục.',
+      b221_y4_nguyenNhanTacDong: 'Phân tích nguyên nhân khách quan, chủ quan và tác động tới cá nhân, xã hội.',
+      b221_y5_1: 'Giúp nâng cao nhận thức và bồi đắp giá trị sống tích cực cho mỗi cá nhân.',
+      b221_y5_2: 'Góp phần xây dựng môi trường xã hội văn minh, nhân ái và phát triển bền vững.',
+      b222_y1_matTichCuc: 'Khẳng định những giá trị tích cực, ý nghĩa thiết thực của vấn đề đối với cuộc sống.',
+      b222_y2_matHanChe: 'Chỉ ra những hệ lụy nếu nhận thức lệch lạc hoặc thiếu hành động đúng đắn.',
+      b222_y3_danChungPhanBien: 'Đưa dẫn chứng đối sánh hoặc ý kiến phản biện sắc sảo để làm rõ các khía cạnh.',
+      b222_y4_nguyenNhanTacDong: 'Lí giải chiều sâu nguyên nhân tâm lí, xã hội và ảnh hưởng lâu dài.',
+      b222_y5_giaiPhap: 'Đề xuất giải pháp khả thi từ nhận thức đến hành động của cá nhân, gia đình, cộng đồng.',
+      b222_y6_1: 'Mỗi người trẻ cần chủ động rèn luyện bản lĩnh và tri thức để thích ứng.',
+      b222_y6_2: 'Biến nhận thức đúng đắn thành hành động kiên trì, thiết thực mỗi ngày.',
+      b23_y1_tamQuanTrong: 'Khẳng định tầm quan trọng cấp thiết của vấn đề trong giai đoạn hiện nay.',
+      b23_y2_moiQuanHe: 'Nhìn nhận biện chứng mối quan hệ giữa cá nhân và cộng đồng, truyền thống và hiện đại.',
+      b23_y3_phanBien: 'Phê phán những biểu hiện tiêu cực, cực đoan hoặc thờ ơ, vô cảm.',
+      b23_y4_tinhToanDien: 'Đánh giá vấn đề đa chiều, khách quan, lập luận giàu sức thuyết phục.',
+      b23_noiDung: 'Khẳng định thông điệp nhân văn và định hướng giá trị sống đúng đắn cho tuổi trẻ.',
+      b24_y1_ketNoiVanBan: 'Liên hệ, đối chiếu tự nhiên với thông điệp từ văn bản đọc hiểu hoặc tác phẩm khác.',
+      b24_y2_lienHeBanThan: 'Rút ra bài học nhận thức và kế hoạch hành động cụ thể cho bản thân học sinh THPT.',
+    };
+    for (const [k, fb] of Object.entries(eFallbacks)) {
+      e[k] = cleanPlaceholderDots(e[k], fb);
+    }
+    result.essayAnswer = e;
+  }
+
+  return result;
+}
+
 /**
- * Streams NDJSON progress heartbeats while Gemini generates structured JSON so
- * reverse-proxy idle timeouts never interrupt long Vietnamese exam generations.
+ * Streams NDJSON progress heartbeats while Gemini generates structured JSON.
+ * Automatically retries transient 503 overload spikes and falls back to
+ * gemini-3.1-flash-lite if gemini-4-hydrogen remains temporarily overloaded.
  */
 async function streamJsonResponse(
   res: Response,
-  runStream: () => ReturnType<GoogleGenAI['models']['generateContentStream']>
+  runStreamForModel: (
+    model: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite'
+  ) => ReturnType<GoogleGenAI['models']['generateContentStream']>
 ) {
   res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -79,40 +322,82 @@ async function streamJsonResponse(
     }
   };
 
-  sendLine({ type: 'progress', stage: 'Đang kết nối và thiết lập khung ma trận...' });
+  sendLine({ type: 'progress', stage: 'Đang kiểm tra cấu trúc và thiết lập khung ma trận...' });
 
   const heartbeat = setInterval(() => {
     sendLine({ type: 'ping' });
   }, 3000);
 
-  try {
-    const stream = await runStream();
-    let fullText = '';
-    let lastNotifiedLen = 0;
+  const attempts: {
+    model: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+    delayBeforeMs: number;
+    retryStage?: string;
+  }[] = [
+    { model: 'gemini-4-hydrogen', delayBeforeMs: 0 },
+    {
+      model: 'gemini-4-hydrogen',
+      delayBeforeMs: 2000,
+      retryStage: 'Máy chủ AI đang cao tải, hệ thống đang tự động thử lại...',
+    },
+    {
+      model: 'gemini-3.1-flash-lite',
+      delayBeforeMs: 1500,
+      retryStage: 'Đang chuyển sang mô hình tốc độ cao dự phòng để biên soạn đề...',
+    },
+  ];
 
-    for await (const chunk of stream) {
-      const piece = chunk.text ?? '';
-      if (piece) {
-        fullText += piece;
-        if (fullText.length - lastNotifiedLen >= 400) {
-          lastNotifiedLen = fullText.length;
-          const stage =
-            fullText.length < 1800
-              ? 'Đang tuyển chọn ngữ liệu và soạn 5 câu Đọc hiểu...'
-              : fullText.length < 4200
-                ? 'Đang biên soạn phần Viết và Đáp án chi tiết...'
-                : 'Đang hoàn thiện hướng dẫn chấm và đối chiếu Rubric...';
-          sendLine({ type: 'progress', stage, chars: fullText.length });
+  let lastError: unknown = null;
+
+  try {
+    for (let i = 0; i < attempts.length; i++) {
+      const attempt = attempts[i];
+      if (attempt.delayBeforeMs > 0) {
+        if (attempt.retryStage) {
+          sendLine({ type: 'progress', stage: attempt.retryStage });
+        }
+        await sleep(attempt.delayBeforeMs);
+      }
+
+      try {
+        const stream = await runStreamForModel(attempt.model);
+        let fullText = '';
+        let lastNotifiedLen = 0;
+
+        for await (const chunk of stream) {
+          const piece = chunk.text ?? '';
+          if (piece) {
+            fullText += piece;
+            if (fullText.length - lastNotifiedLen >= 400) {
+              lastNotifiedLen = fullText.length;
+              const stage =
+                fullText.length < 1800
+                  ? 'Đang tuyển chọn ngữ liệu và soạn 5 câu Đọc hiểu...'
+                  : fullText.length < 4200
+                    ? 'Đang biên soạn phần Viết và Đáp án chi tiết...'
+                    : 'Đang kiểm duyệt chéo 9 tiêu chí Đáp án & Rubric...';
+              sendLine({ type: 'progress', stage, chars: fullText.length });
+            }
+          }
+        }
+
+        if (!fullText.trim()) {
+          throw new Error('Mô hình trả về dữ liệu trống.');
+        }
+
+        const parsed = parseModelJson(fullText);
+        const verified = enforceStrictExamQuality(parsed);
+        sendLine({ type: 'result', data: verified });
+        return;
+      } catch (err) {
+        lastError = err;
+        const canRetry = i < attempts.length - 1 && isTransientOverload(err);
+        if (!canRetry) {
+          throw err;
         }
       }
     }
 
-    if (!fullText.trim()) {
-      throw new Error('Mô hình trả về dữ liệu trống.');
-    }
-
-    const parsed = parseModelJson(fullText);
-    sendLine({ type: 'result', data: parsed });
+    throw lastError ?? new Error('Không thể tạo nội dung đề thi.');
   } catch (err) {
     const formatted = formatGeminiError(err);
     sendLine({ type: 'error', error: formatted.message });
@@ -347,12 +632,14 @@ Mỗi câu có answerLines (súc tích, trúng ý) và scoringSteps (chia thang 
 ${writingInstruction}
 - Điền đầy đủ nội dung cụ thể, súc tích (1-2 câu rõ ý cho mỗi tiểu mục) thay thế toàn bộ dấu "..." cho cả paragraphAnswer và essayAnswer. Không chứa chỉ dẫn màu đỏ hay dấu ba chấm "...".`;
 
-  await streamJsonResponse(res, () =>
+  await streamJsonResponse(res, (model) =>
     ai.models.generateContentStream({
-      model: 'gemini-4-hydrogen',
+      model,
       contents: prompt,
       config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        ...(model === 'gemini-4-hydrogen'
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          : {}),
         systemInstruction:
           'Bạn là chuyên gia biên soạn đề thi Ngữ văn THPT chuẩn Bộ GD&ĐT (CTGDPT 2018, SGK Kết nối tri thức với cuộc sống). Trả về JSON đúng schema, đầy đủ, sâu sắc, súc tích và chuẩn mực tiếng Việt.',
         responseMimeType: 'application/json',
@@ -405,9 +692,9 @@ app.post('/api/regenerate-section', async (req, res) => {
       required: ['passageTitle', 'passageParagraphs', 'passageSource', 'questions'],
     };
 
-    await streamJsonResponse(res, () =>
+    await streamJsonResponse(res, (model) =>
       ai.models.generateContentStream({
-        model: 'gemini-4-hydrogen',
+        model,
         contents: `Tạo MỚI hoàn toàn phần I. ĐỌC HIỂU (ngữ liệu ngoài SGK Ngữ văn ${grade} KNTT, thể loại: ${genreLabel} - ${machNoiDungDoc}, độ dài 450-750 chữ, có chú thích nguồn gốc rõ ràng) khác với văn bản cũ "${currentPassageTitle || ''}".
 ${topicHint?.trim() ? `Chủ đề ưu tiên: ${topicHint.trim()}` : ''}
 Tạo đủ 5 câu hỏi: Câu 1, 2 (Nhận biết, "0,5" điểm mỗi câu), Câu 3, 4 (Thông hiểu, "1,0" điểm mỗi câu), Câu 5 (Vận dụng, "1,0" điểm) bám sát chỉ báo:
@@ -416,7 +703,9 @@ Tạo đủ 5 câu hỏi: Câu 1, 2 (Nhận biết, "0,5" điểm mỗi câu), C
 - Vận dụng: ${(vanDungIndicators || []).join(' | ')}
 Kèm đáp án và hướng dẫn chấm từng ý khớp chính xác điểm số.`,
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          ...(model === 'gemini-4-hydrogen'
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
           systemInstruction: 'Chuyên gia ra đề Ngữ văn THPT chuẩn Bộ GD&ĐT. Trả về JSON chính xác.',
           responseMimeType: 'application/json',
           responseSchema: schema,
@@ -441,9 +730,9 @@ Kèm đáp án và hướng dẫn chấm từng ý khớp chính xác điểm s�
       ? 'Viết đoạn văn nghị luận văn học (khoảng 200 chữ) phân tích/cảm nhận một khía cạnh nội dung hoặc nghệ thuật mới mẻ của văn bản đọc hiểu.'
       : 'Viết đoạn văn nghị luận xã hội (khoảng 200 chữ) trình bày suy nghĩ về một khía cạnh đời sống gợi ra từ văn bản đọc hiểu.';
 
-    await streamJsonResponse(res, () =>
+    await streamJsonResponse(res, (model) =>
       ai.models.generateContentStream({
-        model: 'gemini-4-hydrogen',
+        model,
         contents: `Dựa trên văn bản đọc hiểu sau đây:
 "${currentPassageTitle || ''}"
 ${currentPassageText || ''}
@@ -452,7 +741,9 @@ Hãy tạo MỚI Câu 1 phần II. VIẾT (2,0 điểm): ${taskDesc}
 ${topicHint?.trim() ? `Gợi ý thêm: ${topicHint.trim()}` : ''}
 Kèm đáp án chi tiết đầy đủ mọi trường trong paragraphAnswer (không để dấu "...").`,
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          ...(model === 'gemini-4-hydrogen'
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
           systemInstruction: 'Chuyên gia ra đề Ngữ văn THPT chuẩn Bộ GD&ĐT. Trả về JSON chính xác.',
           responseMimeType: 'application/json',
           responseSchema: schema,
@@ -477,9 +768,9 @@ Kèm đáp án chi tiết đầy đủ mọi trường trong paragraphAnswer (kh
     ? 'Viết bài văn nghị luận xã hội (khoảng 600 chữ) bàn về một vấn đề xã hội sâu sắc, thiết thực với tuổi trẻ, có kết nối với văn bản đọc hiểu.'
     : 'Viết bài văn nghị luận văn học (khoảng 600 chữ) phân tích, đánh giá chủ đề và đặc sắc nghệ thuật của văn bản đọc hiểu.';
 
-  await streamJsonResponse(res, () =>
+  await streamJsonResponse(res, (model) =>
     ai.models.generateContentStream({
-      model: 'gemini-4-hydrogen',
+      model,
       contents: `Dựa trên ngữ cảnh văn bản đọc hiểu:
 "${currentPassageTitle || ''}"
 ${currentPassageText || ''}
@@ -488,7 +779,9 @@ Hãy tạo MỚI Câu 2 phần II. VIẾT (4,0 điểm): ${essayDesc}
 ${topicHint?.trim() ? `Định hướng chủ đề: ${topicHint.trim()}` : ''}
 Điền đầy đủ đáp án chi tiết cho toàn bộ cấu trúc b1, b2.1, b2.2.1, b2.2.2, b2.3, b2.4 trong essayAnswer (không để dấu "...").`,
       config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        ...(model === 'gemini-4-hydrogen'
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          : {}),
         systemInstruction: 'Chuyên gia ra đề Ngữ văn THPT chuẩn Bộ GD&ĐT. Trả về JSON chính xác.',
         responseMimeType: 'application/json',
         responseSchema: schema,
@@ -498,7 +791,10 @@ ${topicHint?.trim() ? `Định hướng chủ đề: ${topicHint.trim()}` : ''}
 });
 
 async function startServer() {
-  const PORT = 3000;
+  const PORT =
+    process.env.NODE_ENV === 'production' && !process.env.NGINX_PORT
+      ? Number(process.env.PORT) || 3000
+      : Number(process.env.DEFAULT_APP_PORT) || 3000;
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

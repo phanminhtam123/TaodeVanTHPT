@@ -14,7 +14,9 @@ import {
   DocSectionView,
   ExamDocument,
   GenerateExamRequest,
+  GradeLevel,
   RegenerateTarget,
+  WritingPairing,
 } from './types/exam';
 import {
   SAMPLE_EXAM_DE_54,
@@ -25,7 +27,12 @@ import { DocumentPreview } from './components/DocumentPreview';
 import { GeneratorPanel } from './components/GeneratorPanel';
 import { EditorPanel } from './components/EditorPanel';
 import { SavedLibraryPanel } from './components/SavedLibraryPanel';
+import { QualityCheckBar } from './components/QualityCheckBar';
 import { DocxExportMode, exportExamToDocx } from './utils/exportDocx';
+import {
+  validateCompleteExamDocument,
+  validatePreGenerationRequest,
+} from './utils/examValidator';
 import {
   countVietnameseWords,
   deleteExamFromStorage,
@@ -170,6 +177,31 @@ export default function App() {
 
   const isOverWordLimit = passageWordCount > 1300;
 
+  const validationReport = useMemo(
+    () => validateCompleteExamDocument(exam),
+    [exam]
+  );
+
+  const handleSyncSelectionSpec = (
+    nextGrade: GradeLevel,
+    nextGenreId: string,
+    nextPairing: WritingPairing
+  ) => {
+    const genre = getGenreById(nextGenreId);
+    const nextSpec = buildSpecFromSelection(genre, nextPairing);
+    setExam((prev) => ({
+      ...prev,
+      grade: nextGrade,
+      genreId: genre.id,
+      writingPairing: nextPairing,
+      spec: nextSpec,
+      reading: {
+        ...prev.reading,
+        docHieuEvalCriteria: [...genre.docHieuEvalCriteria],
+      },
+    }));
+  };
+
   const handleNavJump = (sec: Exclude<DocSectionView, 'all'>) => {
     if (activeSection === 'all') {
       const el = document.getElementById(`sec-${sec}`);
@@ -183,15 +215,23 @@ export default function App() {
   };
 
   const handleGenerate = async (req: GenerateExamRequest) => {
+    const preCheckError = validatePreGenerationRequest(req);
+    if (preCheckError) {
+      setErrorMessage(preCheckError);
+      return;
+    }
+
     setIsGenerating(true);
-    setGenerationStage('Đang khởi tạo cấu trúc đề chuẩn Bộ GD&ĐT...');
+    setGenerationStage('Đang kiểm tra tiêu chí & khởi tạo khung ma trận Bộ GD&ĐT...');
     setErrorMessage(null);
     const genre = getGenreById(req.genreId);
     const nextSpec = buildSpecFromSelection(genre, req.writingPairing);
 
     try {
-      const response = await fetch('/api/generate-exam', {
+      const apiUrl = new URL('api/generate-exam', window.location.href).toString();
+      const response = await fetch(apiUrl, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           grade: req.grade,
@@ -299,8 +339,10 @@ export default function App() {
     const genre = getGenreById(exam.genreId);
 
     try {
-      const response = await fetch('/api/regenerate-section', {
+      const apiUrl = new URL('api/regenerate-section', window.location.href).toString();
+      const response = await fetch(apiUrl, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           target,
@@ -605,6 +647,7 @@ export default function App() {
                   errorMessage={errorMessage}
                   onGenerate={handleGenerate}
                   onSyncAdminFields={(patch) => setExam((prev) => ({ ...prev, ...patch }))}
+                  onSyncSelectionSpec={handleSyncSelectionSpec}
                 />
               )}
 
@@ -637,7 +680,7 @@ export default function App() {
         {/* Right Zone: Authentic A4 Document Stage */}
         <section className="min-w-0 flex-1">
           {/* Document Workspace Toolbar (Clean, Zero Pills) */}
-          <div className="no-print mb-5 flex flex-col gap-3 border-b border-[#E2E6EC] pb-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="no-print mb-4 flex flex-col gap-3 border-b border-[#E2E6EC] pb-4 sm:flex-row sm:items-center sm:justify-between">
             {/* Section view filter */}
             <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[#E9EEF4] p-1">
               {sectionTabs.map((tab) => (
@@ -679,7 +722,7 @@ export default function App() {
           </div>
 
           {/* Quiet Unboxed Inline Metadata Line (Zero Pill Discipline) */}
-          <div className="no-print mb-5 flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[#475569]">
+          <div className="no-print mb-3 flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-[#475569]">
             <div className="flex flex-wrap items-center gap-2 tabular-nums">
               <span className="font-semibold text-[#161C24]">
                 {exam.examCode || 'Chưa đặt mã đề'}
@@ -698,6 +741,9 @@ export default function App() {
               Thể thức Word NĐ30: Times New Roman 13pt · Lề 2–2–3–1,5cm
             </div>
           </div>
+
+          {/* Real-time 9-Criteria Compliance Bar */}
+          <QualityCheckBar report={validationReport} />
 
           {/* Loading overlay banner when generating */}
           {(isGenerating || regeneratingTarget !== null) && (

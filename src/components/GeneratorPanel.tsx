@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Loader2, Wand2, ChevronDown, ChevronUp } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { Loader2, Wand2, ChevronDown, ChevronUp, CheckCircle2, AlertTriangle } from 'lucide-react';
 import {
   ExamDocument,
   GenerateExamRequest,
@@ -7,6 +7,7 @@ import {
   WritingPairing,
 } from '../types/exam';
 import { getGenresByGrade } from '../data/knttTemplates';
+import { countVietnameseWords } from '../utils/wordCount';
 
 interface GeneratorPanelProps {
   exam: ExamDocument;
@@ -14,6 +15,7 @@ interface GeneratorPanelProps {
   errorMessage: string | null;
   onGenerate: (req: GenerateExamRequest) => Promise<void>;
   onSyncAdminFields: (patch: Partial<ExamDocument>) => void;
+  onSyncSelectionSpec: (grade: GradeLevel, genreId: string, pairing: WritingPairing) => void;
 }
 
 export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
@@ -22,6 +24,7 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
   errorMessage,
   onGenerate,
   onSyncAdminFields,
+  onSyncSelectionSpec,
 }) => {
   const [grade, setGrade] = useState<GradeLevel>(exam.grade);
   const [genreId, setGenreId] = useState<string>(exam.genreId);
@@ -31,16 +34,38 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
   const [customPassage, setCustomPassage] = useState<string>('');
   const [customPassageSource, setCustomPassageSource] = useState<string>('');
   const [showAdminConfig, setShowAdminConfig] = useState<boolean>(false);
+  const [showPreCheckDetails, setShowPreCheckDetails] = useState<boolean>(false);
 
   const genres = getGenresByGrade(grade);
   const selectedGenre = genres.find((g) => g.id === genreId) ?? genres[0];
+
+  const customPassageWords = useMemo(() => {
+    if (!showCustomPassage || !customPassage.trim()) return 0;
+    return countVietnameseWords([customPassage.trim()]);
+  }, [showCustomPassage, customPassage]);
+
+  const customPassageInvalid =
+    showCustomPassage &&
+    customPassage.trim().length > 0 &&
+    (customPassageWords < 50 || customPassageWords > 1300);
 
   const handleGradeChange = (nextGrade: GradeLevel) => {
     setGrade(nextGrade);
     const nextGenres = getGenresByGrade(nextGrade);
     if (nextGenres.length > 0) {
       setGenreId(nextGenres[0].id);
+      onSyncSelectionSpec(nextGrade, nextGenres[0].id, writingPairing);
     }
+  };
+
+  const handleGenreChange = (nextGenreId: string) => {
+    setGenreId(nextGenreId);
+    onSyncSelectionSpec(grade, nextGenreId, writingPairing);
+  };
+
+  const handlePairingChange = (nextPairing: WritingPairing) => {
+    setWritingPairing(nextPairing);
+    onSyncSelectionSpec(grade, selectedGenre.id, nextPairing);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -62,7 +87,7 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
   };
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-5">
+    <form onSubmit={handleSubmit} className="space-y-4">
       {/* Grade selector */}
       <div>
         <label className="mb-1.5 block text-xs font-semibold text-[#334155]">
@@ -94,7 +119,7 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
         <select
           id="genre-select"
           value={selectedGenre.id}
-          onChange={(e) => setGenreId(e.target.value)}
+          onChange={(e) => handleGenreChange(e.target.value)}
           className="w-full rounded-lg border border-[#D4DCE6] bg-white px-3 py-2.5 text-sm text-[#161C24] focus:border-[#9B1C2E] focus:outline-none focus:ring-2 focus:ring-[#9B1C2E]/15"
         >
           {genres.map((g) => (
@@ -124,7 +149,7 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
               name="writingPairing"
               value="nlvh_2_nlxh_4"
               checked={writingPairing === 'nlvh_2_nlxh_4'}
-              onChange={() => setWritingPairing('nlvh_2_nlxh_4')}
+              onChange={() => handlePairingChange('nlvh_2_nlxh_4')}
               className="mt-0.5 accent-[#9B1C2E]"
             />
             <div className="text-xs leading-relaxed">
@@ -149,7 +174,7 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
               name="writingPairing"
               value="nlxh_2_nlvh_4"
               checked={writingPairing === 'nlxh_2_nlvh_4'}
-              onChange={() => setWritingPairing('nlxh_2_nlvh_4')}
+              onChange={() => handlePairingChange('nlxh_2_nlvh_4')}
               className="mt-0.5 accent-[#9B1C2E]"
             />
             <div className="text-xs leading-relaxed">
@@ -194,9 +219,25 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
               rows={5}
               value={customPassage}
               onChange={(e) => setCustomPassage(e.target.value)}
-              placeholder="Dán đoạn trích truyện ngắn, bài thơ hoặc văn bản đọc hiểu ngoài SGK (tối đa 1300 chữ). AI sẽ giữ nguyên văn bản và tự biên soạn 5 câu đọc hiểu, 2 câu viết, đáp án & Rubric..."
+              placeholder="Dán đoạn trích truyện ngắn, bài thơ hoặc văn bản đọc hiểu ngoài SGK (50 – 1300 chữ). AI sẽ giữ nguyên văn bản và tự biên soạn 5 câu đọc hiểu, 2 câu viết, đáp án & Rubric..."
               className="w-full rounded-lg border border-[#D4DCE6] bg-white p-2.5 text-xs leading-relaxed text-[#161C24] placeholder:text-[#94A3B8] focus:border-[#9B1C2E] focus:outline-none focus:ring-2 focus:ring-[#9B1C2E]/15"
             />
+            {customPassage.trim().length > 0 && (
+              <div
+                className={`flex items-center justify-between text-[11px] tabular-nums ${
+                  customPassageInvalid ? 'font-semibold text-[#9B1C2E]' : 'text-[#15803D]'
+                }`}
+              >
+                <span>Độ dài ngữ liệu đã nhập: {customPassageWords}/1300 chữ</span>
+                <span>
+                  {customPassageWords < 50
+                    ? 'Tối thiểu 50 chữ'
+                    : customPassageWords > 1300
+                      ? 'Vượt giới hạn 1300 chữ'
+                      : 'Đạt chuẩn Bộ GD&ĐT'}
+                </span>
+              </div>
+            )}
             <input
               type="text"
               value={customPassageSource}
@@ -293,6 +334,64 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
         )}
       </div>
 
+      {/* Pre-Generation Compliance Inspection Box */}
+      <div className="rounded-lg border border-[#E2E6EC] bg-[#FAFBFD] p-3">
+        <button
+          type="button"
+          onClick={() => setShowPreCheckDetails((v) => !v)}
+          className="flex w-full items-center justify-between text-left text-xs font-semibold text-[#161C24]"
+        >
+          <span className="flex items-center gap-1.5">
+            {customPassageInvalid ? (
+              <AlertTriangle className="h-3.5 w-3.5 text-[#B45309]" />
+            ) : (
+              <CheckCircle2 className="h-3.5 w-3.5 text-[#15803D]" />
+            )}
+            <span>Kiểm tra cấu trúc trước khi tạo đề</span>
+          </span>
+          {showPreCheckDetails ? (
+            <ChevronUp className="h-3.5 w-3.5 text-[#64748B]" />
+          ) : (
+            <ChevronDown className="h-3.5 w-3.5 text-[#64748B]" />
+          )}
+        </button>
+
+        <div className="mt-1.5 text-[11px] leading-relaxed text-[#475569]">
+          5 câu Đọc hiểu (4,0đ: 2 NB · 2 TH · 1 VD) + 2 câu Viết (6,0đ: 200 chữ & 600 chữ) + Đáp
+          án & Rubric 4 mức.
+        </div>
+
+        {showPreCheckDetails && (
+          <div className="mt-2.5 space-y-1.5 border-t border-[#E2E6EC] pt-2 text-[11px] text-[#334155]">
+            <div>
+              <span className="font-semibold">• Mạch đọc hiểu:</span>{' '}
+              {selectedGenre.machNoiDungDoc} ({selectedGenre.nhanBietIndicators.length} chỉ báo NB,{' '}
+              {selectedGenre.thongHieuIndicators.length} chỉ báo TH,{' '}
+              {selectedGenre.vanDungIndicators.length} chỉ báo VD).
+            </div>
+            <div>
+              <span className="font-semibold">• Câu 1 Viết (2,0đ):</span>{' '}
+              {writingPairing === 'nlvh_2_nlxh_4'
+                ? selectedGenre.paragraphTargetLabel
+                : 'Đoạn văn nghị luận xã hội (khoảng 200 chữ)'}
+              .
+            </div>
+            <div>
+              <span className="font-semibold">• Câu 2 Viết (4,0đ):</span>{' '}
+              {writingPairing === 'nlvh_2_nlxh_4'
+                ? 'Bài văn nghị luận xã hội (khoảng 600 chữ)'
+                : 'Bài văn nghị luận văn học (khoảng 600 chữ)'}
+              .
+            </div>
+            <div>
+              <span className="font-semibold">• Kiểm duyệt tự động:</span> Chuẩn hóa động từ nhận
+              thức, giới hạn ≤ 1300 chữ, điền đầy đủ 27 tiểu mục đáp án và Rubric, xóa sạch dấu
+              “…”.
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Error message */}
       {errorMessage && (
         <div
@@ -306,26 +405,21 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
       {/* Primary Action */}
       <button
         type="submit"
-        disabled={isGenerating}
+        disabled={isGenerating || customPassageInvalid}
         className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#9B1C2E] px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#7F1524] disabled:cursor-not-allowed disabled:opacity-65"
       >
         {isGenerating ? (
           <>
             <Loader2 className="h-4 w-4 animate-spin" />
-            <span>Đang biên soạn trọn bộ I–V...</span>
+            <span>Đang kiểm duyệt & biên soạn I–V...</span>
           </>
         ) : (
           <>
             <Wand2 className="h-4 w-4" />
-            <span>Tạo đề mới theo chuẩn Bộ GD&ĐT</span>
+            <span>Tạo đề hoàn chỉnh chuẩn Bộ GD&ĐT</span>
           </>
         )}
       </button>
-
-      <p className="text-[11px] leading-relaxed text-[#64748B]">
-        Hệ thống tự động giữ nguyên tỉ lệ Ma trận (22,5% NB · 35% TH · 42,5% VD), khung Đặc tả
-        CTGDPT 2018 và cấu trúc Rubric chấm điểm phần Viết theo đúng mẫu đính kèm.
-      </p>
     </form>
   );
 };
