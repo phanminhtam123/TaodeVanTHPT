@@ -85,6 +85,7 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const [topicHint, setTopicHint] = useState<string>('');
+  const [targetPassageWords, setTargetPassageWords] = useState<number>(600);
   const [showCustomPassage, setShowCustomPassage] = useState<boolean>(false);
   const [customPassage, setCustomPassage] = useState<string>('');
   const [customPassageSource, setCustomPassageSource] = useState<string>('');
@@ -388,7 +389,7 @@ export default function App() {
             savePipelineState(workingState);
           } else if (stageId === 'III') {
             setGenerationStage(
-              'Luồng III/V: Đang tuyển chọn ngữ liệu ngoài SGK (≤ 1300 chữ) và biên soạn 7 câu hỏi Đề kiểm tra...'
+              `Luồng III/V: Đang tuyển chọn ngữ liệu ngoài SGK (~${req.passageWordCount || 600} chữ, ≤ 1300 chữ) và biên soạn 7 câu hỏi Đề kiểm tra...`
             );
 
             const responseIII = await fetch(apiUrl, {
@@ -406,6 +407,7 @@ export default function App() {
                 vanDungIndicators: nextSpec.vanDungIndicators,
                 writingPairing: req.writingPairing,
                 topicHint: req.topicHint,
+                passageWordCount: req.passageWordCount,
                 customPassage: req.customPassage,
                 customPassageSource: req.customPassageSource,
               }),
@@ -714,6 +716,7 @@ export default function App() {
       schoolYear: exam.schoolYear,
       durationMinutes: exam.durationMinutes,
       topicHint: topicHint.trim() || undefined,
+      passageWordCount: targetPassageWords,
       customPassage: showCustomPassage ? customPassage.trim() || undefined : undefined,
       customPassageSource: showCustomPassage ? customPassageSource.trim() || undefined : undefined,
     });
@@ -740,6 +743,7 @@ export default function App() {
           thongHieuIndicators: exam.spec.thongHieuIndicators,
           vanDungIndicators: exam.spec.vanDungIndicators,
           writingPairing: exam.writingPairing,
+          passageWordCount: targetPassageWords,
           currentPassageTitle: exam.reading.passageTitle,
           currentPassageText: exam.reading.passageParagraphs.join('\n\n'),
         }),
@@ -1074,10 +1078,12 @@ export default function App() {
                   isGenerating={isGenerating}
                   errorMessage={errorMessage}
                   topicHint={topicHint}
+                  passageWordCount={targetPassageWords}
                   showCustomPassage={showCustomPassage}
                   customPassage={customPassage}
                   customPassageSource={customPassageSource}
                   onChangeTopicHint={setTopicHint}
+                  onChangePassageWordCount={setTargetPassageWords}
                   onToggleCustomPassage={() => setShowCustomPassage((v) => !v)}
                   onChangeCustomPassage={setCustomPassage}
                   onChangeCustomPassageSource={setCustomPassageSource}

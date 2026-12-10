@@ -90,6 +90,14 @@ export function validatePreGenerationRequest(req: GenerateExamRequest): string |
       return `Ngữ liệu giáo viên cung cấp có ${words} chữ, vượt quá giới hạn tối đa 1300 chữ theo quy định của Bộ GD&ĐT. Vui lòng rút gọn ngữ liệu trước khi tạo đề.`;
     }
   }
+  if (
+    req.passageWordCount !== undefined &&
+    (!Number.isFinite(req.passageWordCount) ||
+      req.passageWordCount < 100 ||
+      req.passageWordCount > 1300)
+  ) {
+    return 'Số lượng từ cho văn bản đọc hiểu phải nằm trong khoảng từ 100 đến 1300 chữ (theo quy định tối đa 1300 chữ của Bộ GD&ĐT).';
+  }
   return null;
 }
 
@@ -121,7 +129,7 @@ export function validateCompleteExamDocument(exam: ExamDocument): ExamValidation
   // 2. Độ dài ngữ liệu & Nguồn trích dẫn
   const wordCount = countVietnameseWords(exam.reading.passageParagraphs);
   const hasSource = exam.reading.passageSource.trim().length >= 8;
-  const validWordCount = wordCount >= 120 && wordCount <= 1300;
+  const validWordCount = wordCount >= 80 && wordCount <= 1300;
 
   items.push({
     id: 'reading_passage',

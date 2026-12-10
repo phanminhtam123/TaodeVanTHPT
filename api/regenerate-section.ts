@@ -458,6 +458,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     vanDungIndicators,
     writingPairing,
     topicHint,
+    passageWordCount,
     currentPassageText,
     currentPassageTitle,
   } = body;
@@ -478,6 +479,14 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
   const isDefaultPairing = writingPairing !== 'nlxh_2_nlvh_4';
 
+  const parsedTargetWords = Number(passageWordCount);
+  const targetWords =
+    Number.isFinite(parsedTargetWords) && parsedTargetWords >= 100 && parsedTargetWords <= 1300
+      ? Math.round(parsedTargetWords)
+      : 600;
+  const minWords = Math.max(80, Math.round(targetWords * 0.85));
+  const maxWords = Math.min(1300, Math.round(targetWords * 1.15));
+
   if (target === 'reading') {
     const schema = {
       type: Type.OBJECT,
@@ -493,7 +502,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     await streamJsonResponse(res, (model) =>
       ai.models.generateContentStream({
         model,
-        contents: `Tạo MỚI hoàn toàn phần I. ĐỌC HIỂU (ngữ liệu ngoài SGK Ngữ văn ${grade} KNTT, thể loại: ${genreLabel} - ${machNoiDungDoc}, độ dài 450-750 chữ, có chú thích nguồn gốc rõ ràng) khác với văn bản cũ "${currentPassageTitle || ''}".
+        contents: `Tạo MỚI hoàn toàn phần I. ĐỌC HIỂU (ngữ liệu ngoài SGK Ngữ văn ${grade} KNTT, thể loại: ${genreLabel} - ${machNoiDungDoc}, độ dài bám sát mục tiêu khoảng ${targetWords} chữ, dao động trong khoảng ${minWords}–${maxWords} chữ, tuyệt đối không vượt quá 1300 chữ, có chú thích nguồn gốc rõ ràng) khác với văn bản cũ "${currentPassageTitle || ''}".
 ${topicHint?.trim() ? `Chủ đề ưu tiên: ${topicHint.trim()}` : ''}
 Tạo đủ 5 câu hỏi: Câu 1, 2 (Nhận biết, "0,5" điểm mỗi câu), Câu 3, 4 (Thông hiểu, "1,0" điểm mỗi câu), Câu 5 (Vận dụng, "1,0" điểm) bám sát chỉ báo:
 - Nhận biết: ${(nhanBietIndicators || []).join(' | ')}

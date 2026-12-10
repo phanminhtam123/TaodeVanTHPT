@@ -25,10 +25,12 @@ interface GeneratorPanelProps {
   isGenerating: boolean;
   errorMessage: string | null;
   topicHint: string;
+  passageWordCount: number;
   showCustomPassage: boolean;
   customPassage: string;
   customPassageSource: string;
   onChangeTopicHint: (val: string) => void;
+  onChangePassageWordCount: (val: number) => void;
   onToggleCustomPassage: () => void;
   onChangeCustomPassage: (val: string) => void;
   onChangeCustomPassageSource: (val: string) => void;
@@ -38,16 +40,25 @@ interface GeneratorPanelProps {
   onSyncSelectionSpec: (grade: GradeLevel, genreId: string, pairing: WritingPairing) => void;
 }
 
+const PASSAGE_WORD_PRESETS = [
+  { label: 'Ngắn', sub: '~300 chữ', value: 300 },
+  { label: 'Vừa', sub: '~600 chữ', value: 600 },
+  { label: 'Dài', sub: '~900 chữ', value: 900 },
+  { label: 'Rất dài', sub: '~1150 chữ', value: 1150 },
+];
+
 export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
   exam,
   pipelineState,
   isGenerating,
   errorMessage,
   topicHint,
+  passageWordCount,
   showCustomPassage,
   customPassage,
   customPassageSource,
   onChangeTopicHint,
+  onChangePassageWordCount,
   onToggleCustomPassage,
   onChangeCustomPassage,
   onChangeCustomPassageSource,
@@ -102,6 +113,7 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const clampedWords = Math.min(1300, Math.max(100, Math.round(passageWordCount || 600)));
     await onGenerate({
       grade,
       genreId: selectedGenre.id,
@@ -113,6 +125,7 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
       schoolYear: exam.schoolYear,
       durationMinutes: exam.durationMinutes,
       topicHint: topicHint.trim() || undefined,
+      passageWordCount: clampedWords,
       customPassage: showCustomPassage ? customPassage.trim() || undefined : undefined,
       customPassageSource: showCustomPassage ? customPassageSource.trim() || undefined : undefined,
     });
@@ -161,6 +174,78 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
           ))}
         </select>
         <p className="mt-1.5 text-xs text-[#64748B]">{selectedGenre.knttLessonRef}</p>
+      </div>
+
+      {/* Passage Word Count Selector */}
+      <div>
+        <div className="mb-1.5 flex items-center justify-between gap-2">
+          <label htmlFor="passage-word-count" className="text-xs font-semibold text-[#334155]">
+            Số lượng từ văn bản Đọc hiểu
+          </label>
+          <div className="flex items-center gap-1.5">
+            <input
+              id="passage-word-count"
+              type="number"
+              min={100}
+              max={1300}
+              step={50}
+              value={passageWordCount}
+              onChange={(e) => {
+                const parsed = Number(e.target.value);
+                if (Number.isFinite(parsed)) {
+                  onChangePassageWordCount(parsed);
+                }
+              }}
+              onBlur={() => {
+                const clamped = Math.min(1300, Math.max(100, Math.round(passageWordCount || 600)));
+                onChangePassageWordCount(clamped);
+              }}
+              className="w-20 rounded-md border border-[#D4DCE6] bg-white px-2 py-1 text-right text-xs font-semibold tabular-nums text-[#161C24] focus:border-[#9B1C2E] focus:outline-none focus:ring-2 focus:ring-[#9B1C2E]/15"
+            />
+            <span className="text-xs font-medium text-[#475569]">chữ</span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-4 gap-1 rounded-lg bg-[#EDF1F5] p-1">
+          {PASSAGE_WORD_PRESETS.map((preset) => {
+            const isActive = Math.abs(passageWordCount - preset.value) <= 50;
+            return (
+              <button
+                key={preset.value}
+                type="button"
+                onClick={() => onChangePassageWordCount(preset.value)}
+                className={`rounded-md px-1 py-1.5 text-center transition-colors ${
+                  isActive
+                    ? 'bg-white text-[#9B1C2E] shadow-xs'
+                    : 'text-[#475569] hover:text-[#161C24]'
+                }`}
+              >
+                <div className="text-[11px] font-semibold leading-tight">{preset.label}</div>
+                <div className="mt-0.5 text-[10px] tabular-nums opacity-80">{preset.sub}</div>
+              </button>
+            );
+          })}
+        </div>
+
+        <input
+          type="range"
+          min={100}
+          max={1300}
+          step={50}
+          value={Math.min(1300, Math.max(100, passageWordCount || 600))}
+          onChange={(e) => onChangePassageWordCount(Number(e.target.value))}
+          aria-label="Chọn số lượng từ mục tiêu cho văn bản đọc hiểu"
+          className="mt-2 h-1.5 w-full cursor-pointer accent-[#9B1C2E]"
+        />
+
+        <div className="mt-1 flex items-center justify-between text-[11px] text-[#64748B] tabular-nums">
+          <span>
+            {showCustomPassage && customPassage.trim().length > 0
+              ? 'Đang ưu tiên ngữ liệu riêng giáo viên nhập'
+              : `Mục tiêu: ~${Math.min(1300, Math.max(100, Math.round(passageWordCount || 600)))} chữ (tối đa 1300 chữ)`}
+          </span>
+          <span>100 – 1300</span>
+        </div>
       </div>
 
       {/* Writing pairing */}

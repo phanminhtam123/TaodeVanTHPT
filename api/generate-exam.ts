@@ -937,6 +937,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     vanDungIndicators,
     writingPairing,
     topicHint,
+    passageWordCount,
     customPassage,
     customPassageSource,
     passageTitle,
@@ -964,6 +965,20 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
   const isDefaultPairing = writingPairing !== 'nlxh_2_nlvh_4';
 
+  const parsedTargetWords = Number(passageWordCount);
+  const targetWords =
+    Number.isFinite(parsedTargetWords) && parsedTargetWords >= 100 && parsedTargetWords <= 1300
+      ? Math.round(parsedTargetWords)
+      : 600;
+  const minWords = Math.max(80, Math.round(targetWords * 0.85));
+  const maxWords = Math.min(1300, Math.round(targetWords * 1.15));
+  const paragraphSuggestion =
+    targetWords <= 350
+      ? '2 - 3 đoạn văn ngắn (hoặc 3 - 4 khổ thơ nếu là thể loại thơ)'
+      : targetWords <= 750
+        ? '4 - 5 đoạn văn (hoặc 4 - 6 khổ thơ nếu là thể loại thơ)'
+        : '6 - 8 đoạn văn giàu chi tiết, diễn biến đầy đặn (hoặc trường đoạn văn học/bài thơ dài tương ứng)';
+
   const writingInstruction = isDefaultPairing
     ? `Phần II. VIẾT (6,0 điểm) — THEO ĐÚNG MẪU ĐỀ 54:
 - Câu 1 (2,0 điểm): Viết đoạn văn nghị luận văn học (khoảng 200 chữ) phân tích/cảm nhận một phương diện nội dung hoặc nghệ thuật (nhân vật, chi tiết, hình ảnh, chủ đề...) của văn bản đọc hiểu ở phần I.
@@ -980,7 +995,7 @@ ${customPassage.trim()}
 Nguồn gốc giáo viên cung cấp: ${customPassageSource?.trim() || '(Chú thích theo nguồn ngữ liệu giáo viên cung cấp)'}`
     : `TẠO HOẶC TRÍCH CHỌN MỘT NGỮ LIỆU NGOÀI SGK NGỮ VĂN ${grade} KẾT NỐI TRI THỨC VỚI CUỘC SỐNG (KNTT):
 - Thể loại: ${genreLabel} (${knttLessonRef || ''})
-- Độ dài ngữ liệu: khoảng 450 - 750 chữ (tuyệt đối KHÔNG vượt quá 1300 chữ), chia thành 4-5 đoạn văn (hoặc khổ thơ nếu là thể loại thơ) giàu giá trị văn học, giáo dục, thẩm mĩ, ngôn ngữ tiếng Việt chuẩn mực, giàu cảm xúc.
+- Độ dài ngữ liệu BẮT BUỘC bám sát mục tiêu giáo viên đã chọn: khoảng ${targetWords} chữ (dao động chuẩn trong khoảng ${minWords} - ${maxWords} chữ, tuyệt đối KHÔNG vượt quá 1300 chữ), chia thành ${paragraphSuggestion}, giàu giá trị văn học, giáo dục, thẩm mĩ, ngôn ngữ tiếng Việt chuẩn mực, giàu cảm xúc.
 - Có chú thích nguồn gốc rõ ràng đặt trong ngoặc đơn ở trường passageSource.
 - TUYỆT ĐỐI KHÔNG lấy các tác phẩm đã có trong SGK Ngữ văn 10, 11, 12 bộ Kết nối tri thức với cuộc sống.`;
 

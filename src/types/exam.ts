@@ -142,6 +142,7 @@ export interface GenerateExamRequest {
   schoolYear: string;
   durationMinutes: number;
   topicHint?: string;
+  passageWordCount?: number;
   customPassage?: string;
   customPassageSource?: string;
 }
