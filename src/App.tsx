@@ -10,6 +10,7 @@ import {
   FileDown,
   Loader2,
   Printer,
+  Wand2,
 } from 'lucide-react';
 import {
   DocSectionView,
@@ -41,6 +42,7 @@ import {
   importExamsToStorage,
   loadActiveDraft,
   loadSavedExams,
+  sanitizeExamDocument,
   saveActiveDraft,
   saveExamToStorage,
 } from './utils/wordCount';
@@ -61,6 +63,11 @@ export default function App() {
   const [exportMenuOpen, setExportMenuOpen] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const [topicHint, setTopicHint] = useState<string>('');
+  const [showCustomPassage, setShowCustomPassage] = useState<boolean>(false);
+  const [customPassage, setCustomPassage] = useState<string>('');
+  const [customPassageSource, setCustomPassageSource] = useState<string>('');
 
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -94,14 +101,21 @@ export default function App() {
 
     if (!response.ok && !contentType.includes('ndjson')) {
       const text = await response.text();
+      let serverErrorMsg: string | null = null;
       try {
         const parsedErr = JSON.parse(text);
-        throw new Error(parsedErr?.error || `Lỗi máy chủ (${response.status}).`);
+        if (parsedErr && typeof parsedErr.error === 'string') {
+          serverErrorMsg = parsedErr.error;
+        }
       } catch {
-        throw new Error(
-          `Kết nối máy chủ bị gián đoạn (${response.status}). Vui lòng thử bấm tạo đề lại.`
-        );
+        // Not a JSON body
       }
+      if (serverErrorMsg) {
+        throw new Error(serverErrorMsg);
+      }
+      throw new Error(
+        `Kết nối máy chủ bị gián đoạn (${response.status}). Vui lòng thử bấm tạo đề lại.`
+      );
     }
 
     if (contentType.includes('ndjson') && response.body) {
@@ -327,18 +341,38 @@ export default function App() {
         },
       };
 
-      setExam(nextExam);
-      const updatedSaved = saveExamToStorage(nextExam);
+      const sanitizedExam = sanitizeExamDocument(nextExam);
+      setExam(sanitizedExam);
+      const updatedSaved = saveExamToStorage(sanitizedExam);
       setSavedExams(updatedSaved);
       showToast('Đã tạo trọn bộ Ma trận, Đặc tả, Đề, Đáp án & Rubric thành công.');
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Đã xảy ra lỗi khi kết nối máy chủ tạo đề.'
       );
+      setLeftMode('generate');
     } finally {
       setIsGenerating(false);
       setGenerationStage('');
     }
+  };
+
+  const handleQuickGenerate = async () => {
+    if (isGenerating) return;
+    await handleGenerate({
+      grade: exam.grade,
+      genreId: exam.genreId,
+      writingPairing: exam.writingPairing,
+      examTitle: exam.examTitle,
+      examCode: exam.examCode,
+      departmentName: exam.departmentName,
+      schoolName: exam.schoolName,
+      schoolYear: exam.schoolYear,
+      durationMinutes: exam.durationMinutes,
+      topicHint: topicHint.trim() || undefined,
+      customPassage: showCustomPassage ? customPassage.trim() || undefined : undefined,
+      customPassageSource: showCustomPassage ? customPassageSource.trim() || undefined : undefined,
+    });
   };
 
   const handleRegenerateSection = async (target: RegenerateTarget) => {
@@ -406,34 +440,38 @@ export default function App() {
         }));
         showToast('Đã thay mới ngữ liệu & 5 câu hỏi Đọc hiểu.');
       } else if (target === 'writing1') {
-        setExam((prev) => ({
-          ...prev,
-          updatedAt: new Date().toISOString(),
-          writing: {
-            ...prev.writing,
-            question1Lead: data.question1Lead || '',
-            question1Prompt: data.question1Prompt || prev.writing.question1Prompt,
-          },
-          answers: {
-            ...prev.answers,
-            paragraph: data.paragraphAnswer || prev.answers.paragraph,
-          },
-        }));
+        setExam((prev) =>
+          sanitizeExamDocument({
+            ...prev,
+            updatedAt: new Date().toISOString(),
+            writing: {
+              ...prev.writing,
+              question1Lead: data.question1Lead || '',
+              question1Prompt: data.question1Prompt || prev.writing.question1Prompt,
+            },
+            answers: {
+              ...prev.answers,
+              paragraph: data.paragraphAnswer || prev.answers.paragraph,
+            },
+          })
+        );
         showToast('Đã tạo mới Câu 1 phần Viết (200 chữ) và đáp án.');
       } else {
-        setExam((prev) => ({
-          ...prev,
-          updatedAt: new Date().toISOString(),
-          writing: {
-            ...prev.writing,
-            question2Lead: data.question2Lead || '',
-            question2Prompt: data.question2Prompt || prev.writing.question2Prompt,
-          },
-          answers: {
-            ...prev.answers,
-            essay: data.essayAnswer || prev.answers.essay,
-          },
-        }));
+        setExam((prev) =>
+          sanitizeExamDocument({
+            ...prev,
+            updatedAt: new Date().toISOString(),
+            writing: {
+              ...prev.writing,
+              question2Lead: data.question2Lead || '',
+              question2Prompt: data.question2Prompt || prev.writing.question2Prompt,
+            },
+            answers: {
+              ...prev.answers,
+              essay: data.essayAnswer || prev.answers.essay,
+            },
+          })
+        );
         showToast('Đã tạo mới Câu 2 phần Viết (600 chữ) và đáp án.');
       }
     } catch (err) {
@@ -539,22 +577,37 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
-          <div className="relative shrink-0" ref={exportMenuRef}>
+          {/* Zone 3: Quick Generate + Export Actions */}
+          <div className="flex shrink-0 items-center gap-2.5">
             <button
               type="button"
-              disabled={isExporting}
-              onClick={() => setExportMenuOpen((v) => !v)}
-              className="inline-flex items-center gap-2 rounded-lg bg-[#9B1C2E] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#7F1524] disabled:opacity-65 whitespace-nowrap shrink-0"
+              disabled={isGenerating}
+              onClick={handleQuickGenerate}
+              className="inline-flex items-center gap-2 rounded-lg border border-[#161C24] bg-[#161C24] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#2C3644] disabled:cursor-not-allowed disabled:opacity-65 whitespace-nowrap shrink-0"
             >
-              {isExporting ? (
+              {isGenerating ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <FileDown className="h-3.5 w-3.5" />
+                <Wand2 className="h-3.5 w-3.5" />
               )}
-              <span>Xuất Word TT30</span>
-              <ChevronDown className="h-3.5 w-3.5 opacity-85" />
+              <span>{isGenerating ? 'Đang tạo đề...' : 'Tạo đề'}</span>
             </button>
+
+            <div className="relative shrink-0" ref={exportMenuRef}>
+              <button
+                type="button"
+                disabled={isExporting}
+                onClick={() => setExportMenuOpen((v) => !v)}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#9B1C2E] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#7F1524] disabled:opacity-65 whitespace-nowrap shrink-0"
+              >
+                {isExporting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FileDown className="h-3.5 w-3.5" />
+                )}
+                <span>Xuất Word TT30</span>
+                <ChevronDown className="h-3.5 w-3.5 opacity-85" />
+              </button>
 
             {exportMenuOpen && (
               <div className="absolute right-0 mt-2 w-72 rounded-lg border border-[#E2E6EC] bg-white p-1.5 shadow-lg">
@@ -605,6 +658,7 @@ export default function App() {
                 </button>
               </div>
             )}
+            </div>
           </div>
         </div>
       </header>
@@ -654,6 +708,14 @@ export default function App() {
                   exam={exam}
                   isGenerating={isGenerating}
                   errorMessage={errorMessage}
+                  topicHint={topicHint}
+                  showCustomPassage={showCustomPassage}
+                  customPassage={customPassage}
+                  customPassageSource={customPassageSource}
+                  onChangeTopicHint={setTopicHint}
+                  onToggleCustomPassage={() => setShowCustomPassage((v) => !v)}
+                  onChangeCustomPassage={setCustomPassage}
+                  onChangeCustomPassageSource={setCustomPassageSource}
                   onGenerate={handleGenerate}
                   onSyncAdminFields={(patch) => setExam((prev) => ({ ...prev, ...patch }))}
                   onSyncSelectionSpec={handleSyncSelectionSpec}

@@ -1,5 +1,6 @@
 import React from 'react';
 import { DocSectionView, ExamDocument } from '../types/exam';
+import { sanitizeExamDocument } from '../utils/wordCount';
 
 interface DocumentPreviewProps {
   exam: ExamDocument;
@@ -8,10 +9,11 @@ interface DocumentPreviewProps {
 }
 
 export const DocumentPreview: React.FC<DocumentPreviewProps> = ({
-  exam,
+  exam: rawExam,
   activeSection,
   showRedGuides,
 }) => {
+  const exam = sanitizeExamDocument(rawExam);
   const show = (sec: Exclude<DocSectionView, 'all'>) =>
     activeSection === 'all' || activeSection === sec;
 

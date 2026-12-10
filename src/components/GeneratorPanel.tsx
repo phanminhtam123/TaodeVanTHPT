@@ -13,6 +13,14 @@ interface GeneratorPanelProps {
   exam: ExamDocument;
   isGenerating: boolean;
   errorMessage: string | null;
+  topicHint: string;
+  showCustomPassage: boolean;
+  customPassage: string;
+  customPassageSource: string;
+  onChangeTopicHint: (val: string) => void;
+  onToggleCustomPassage: () => void;
+  onChangeCustomPassage: (val: string) => void;
+  onChangeCustomPassageSource: (val: string) => void;
   onGenerate: (req: GenerateExamRequest) => Promise<void>;
   onSyncAdminFields: (patch: Partial<ExamDocument>) => void;
   onSyncSelectionSpec: (grade: GradeLevel, genreId: string, pairing: WritingPairing) => void;
@@ -22,22 +30,25 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
   exam,
   isGenerating,
   errorMessage,
+  topicHint,
+  showCustomPassage,
+  customPassage,
+  customPassageSource,
+  onChangeTopicHint,
+  onToggleCustomPassage,
+  onChangeCustomPassage,
+  onChangeCustomPassageSource,
   onGenerate,
   onSyncAdminFields,
   onSyncSelectionSpec,
 }) => {
-  const [grade, setGrade] = useState<GradeLevel>(exam.grade);
-  const [genreId, setGenreId] = useState<string>(exam.genreId);
-  const [writingPairing, setWritingPairing] = useState<WritingPairing>(exam.writingPairing);
-  const [topicHint, setTopicHint] = useState<string>('');
-  const [showCustomPassage, setShowCustomPassage] = useState<boolean>(false);
-  const [customPassage, setCustomPassage] = useState<string>('');
-  const [customPassageSource, setCustomPassageSource] = useState<string>('');
   const [showAdminConfig, setShowAdminConfig] = useState<boolean>(false);
   const [showPreCheckDetails, setShowPreCheckDetails] = useState<boolean>(false);
 
+  const grade = exam.grade;
+  const writingPairing = exam.writingPairing;
   const genres = getGenresByGrade(grade);
-  const selectedGenre = genres.find((g) => g.id === genreId) ?? genres[0];
+  const selectedGenre = genres.find((g) => g.id === exam.genreId) ?? genres[0];
 
   const customPassageWords = useMemo(() => {
     if (!showCustomPassage || !customPassage.trim()) return 0;
@@ -50,21 +61,17 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
     (customPassageWords < 50 || customPassageWords > 1300);
 
   const handleGradeChange = (nextGrade: GradeLevel) => {
-    setGrade(nextGrade);
     const nextGenres = getGenresByGrade(nextGrade);
     if (nextGenres.length > 0) {
-      setGenreId(nextGenres[0].id);
       onSyncSelectionSpec(nextGrade, nextGenres[0].id, writingPairing);
     }
   };
 
   const handleGenreChange = (nextGenreId: string) => {
-    setGenreId(nextGenreId);
     onSyncSelectionSpec(grade, nextGenreId, writingPairing);
   };
 
   const handlePairingChange = (nextPairing: WritingPairing) => {
-    setWritingPairing(nextPairing);
     onSyncSelectionSpec(grade, selectedGenre.id, nextPairing);
   };
 
@@ -196,7 +203,7 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
           id="topic-hint"
           type="text"
           value={topicHint}
-          onChange={(e) => setTopicHint(e.target.value)}
+          onChange={(e) => onChangeTopicHint(e.target.value)}
           placeholder="VD: Tình cảm gia đình, bản sắc văn hoá, tuổi trẻ và trách nhiệm..."
           className="w-full rounded-lg border border-[#D4DCE6] bg-white px-3 py-2 text-sm text-[#161C24] placeholder:text-[#94A3B8] focus:border-[#9B1C2E] focus:outline-none focus:ring-2 focus:ring-[#9B1C2E]/15"
         />
@@ -206,7 +213,7 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
       <div className="border-t border-[#E2E6EC] pt-3">
         <button
           type="button"
-          onClick={() => setShowCustomPassage((v) => !v)}
+          onClick={onToggleCustomPassage}
           className="flex w-full items-center justify-between py-1 text-left text-xs font-semibold text-[#334155] hover:text-[#9B1C2E]"
         >
           <span>Sử dụng ngữ liệu riêng của giáo viên (tùy chọn)</span>
@@ -218,7 +225,7 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
             <textarea
               rows={5}
               value={customPassage}
-              onChange={(e) => setCustomPassage(e.target.value)}
+              onChange={(e) => onChangeCustomPassage(e.target.value)}
               placeholder="Dán đoạn trích truyện ngắn, bài thơ hoặc văn bản đọc hiểu ngoài SGK (50 – 1300 chữ). AI sẽ giữ nguyên văn bản và tự biên soạn 5 câu đọc hiểu, 2 câu viết, đáp án & Rubric..."
               className="w-full rounded-lg border border-[#D4DCE6] bg-white p-2.5 text-xs leading-relaxed text-[#161C24] placeholder:text-[#94A3B8] focus:border-[#9B1C2E] focus:outline-none focus:ring-2 focus:ring-[#9B1C2E]/15"
             />
@@ -241,7 +248,7 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
             <input
               type="text"
               value={customPassageSource}
-              onChange={(e) => setCustomPassageSource(e.target.value)}
+              onChange={(e) => onChangeCustomPassageSource(e.target.value)}
               placeholder="Chú thích nguồn gốc: (Trích..., Tác giả..., NXB...)"
               className="w-full rounded-lg border border-[#D4DCE6] bg-white px-3 py-2 text-xs text-[#161C24] placeholder:text-[#94A3B8] focus:border-[#9B1C2E] focus:outline-none focus:ring-2 focus:ring-[#9B1C2E]/15"
             />

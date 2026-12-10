@@ -2,10 +2,8 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import {
-  handleGenerateExamRequest,
-  handleRegenerateSectionRequest,
-} from './api/_examBackend.ts';
+import generateExamHandler from './api/generate-exam.ts';
+import regenerateSectionHandler from './api/regenerate-section.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -26,11 +24,11 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.post('/api/generate-exam', async (req, res) => {
-  await handleGenerateExamRequest(req, res);
+  await generateExamHandler(req, res);
 });
 
 app.post('/api/regenerate-section', async (req, res) => {
-  await handleRegenerateSectionRequest(req, res);
+  await regenerateSectionHandler(req, res);
 });
 
 async function startServer() {

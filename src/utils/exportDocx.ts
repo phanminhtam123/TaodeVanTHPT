@@ -18,6 +18,7 @@ import {
 } from 'docx';
 import { saveAs } from 'file-saver';
 import { ExamDocument } from '../types/exam';
+import { sanitizeExamDocument } from './wordCount';
 
 export type DocxExportMode = 'full' | 'exam_only' | 'answers_only';
 
@@ -1625,7 +1626,11 @@ function buildSectionVRubric(exam: ExamDocument): (Paragraph | Table)[] {
   ];
 }
 
-export async function exportExamToDocx(exam: ExamDocument, mode: DocxExportMode): Promise<void> {
+export async function exportExamToDocx(
+  rawExam: ExamDocument,
+  mode: DocxExportMode
+): Promise<void> {
+  const exam = sanitizeExamDocument(rawExam);
   const portraitProps = {
     page: {
       size: {
