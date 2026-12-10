@@ -500,6 +500,50 @@ function enforceStrictExamQuality(data: Record<string, unknown>): Record<string,
     result.essayAnswer = e;
   }
 
+  if ('readingAnswers' in result && Array.isArray(result.readingAnswers)) {
+    const rawAnsList = result.readingAnswers as Record<string, unknown>[];
+    result.readingAnswers = [0, 1, 2, 3, 4].map((idx) => {
+      const num = idx + 1;
+      const isNB = num <= 2;
+      const item = (rawAnsList[idx] ?? {}) as Record<string, unknown>;
+      const rawAnswers = Array.isArray(item.answerLines) ? item.answerLines : [];
+      const answerLines = rawAnswers
+        .map((a) => cleanPlaceholderDots(a, ''))
+        .filter((a) => a.length > 2);
+      if (answerLines.length === 0) {
+        answerLines.push('- Trả lời đúng trọng tâm yêu cầu câu hỏi dựa trên ngữ liệu đọc hiểu.');
+      }
+      const defaultScoring = isNB
+        ? [
+            'Trả lời được như Đáp án hoặc diễn đạt tương đương: 0,5 điểm',
+            'Trả lời được một nửa yêu cầu hoặc diễn đạt chưa đầy đủ: 0,25 điểm',
+            'Trả lời sai Đáp án hoặc không trả lời: 0,0 điểm',
+          ]
+        : [
+            'Trả lời được đầy đủ, sâu sắc như Đáp án hoặc diễn đạt tương đương: 1,0 điểm',
+            'Trả lời đúng trọng tâm nhưng phân tích/lí giải chưa thật sâu: 0,5 - 0,75 điểm',
+            'Trả lời chung chung, sơ sài, mới chạm được một phần ý: 0,25 điểm',
+            'Trả lời sai Đáp án hoặc không trả lời: 0,0 điểm',
+          ];
+      const rawScoring = Array.isArray(item.scoringSteps) ? item.scoringSteps : [];
+      const cleanedScoring = rawScoring
+        .map((s) => cleanPlaceholderDots(s, ''))
+        .filter((s) => s.length > 4);
+      return {
+        number: num,
+        answerLines,
+        scoringSteps: cleanedScoring.length >= 3 ? cleanedScoring : defaultScoring,
+      };
+    });
+  }
+
+  if (typeof result.rubricIssueDescM4 === 'string') {
+    result.rubricIssueDescM4 = cleanPlaceholderDots(
+      result.rubricIssueDescM4,
+      'Xác định đúng và đầy đủ vấn đề nghị luận về nội dung và nghệ thuật theo yêu cầu của đề.'
+    );
+  }
+
   return result;
 }
 
@@ -509,7 +553,8 @@ async function streamJsonResponse(
   res: ApiResponse,
   runStreamForModel: (
     model: SupportedModel
-  ) => ReturnType<GoogleGenAI['models']['generateContentStream']>
+  ) => ReturnType<GoogleGenAI['models']['generateContentStream']>,
+  initialStageLabel = 'Đang kiểm tra cấu trúc và thiết lập khung ma trận...'
 ) {
   res.statusCode = 200;
   res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -526,7 +571,7 @@ async function streamJsonResponse(
     }
   };
 
-  sendLine({ type: 'progress', stage: 'Đang kiểm tra cấu trúc và thiết lập khung ma trận...' });
+  sendLine({ type: 'progress', stage: initialStageLabel });
 
   const heartbeat = setInterval(() => {
     sendLine({ type: 'ping' });
@@ -573,13 +618,11 @@ async function streamJsonResponse(
             fullText += piece;
             if (fullText.length - lastNotifiedLen >= 400) {
               lastNotifiedLen = fullText.length;
-              const stage =
-                fullText.length < 1800
-                  ? 'Đang tuyển chọn ngữ liệu và soạn 5 câu Đọc hiểu...'
-                  : fullText.length < 4200
-                    ? 'Đang biên soạn phần Viết và Đáp án chi tiết...'
-                    : 'Đang kiểm duyệt chéo 9 tiêu chí Đáp án & Rubric...';
-              sendLine({ type: 'progress', stage, chars: fullText.length });
+              sendLine({
+                type: 'progress',
+                stage: `${initialStageLabel} (${fullText.length} kí tự)...`,
+                chars: fullText.length,
+              });
             }
           }
         }
@@ -630,6 +673,33 @@ const READING_QUESTION_SCHEMA = {
     },
   },
   required: ['number', 'level', 'points', 'prompt', 'answerLines', 'scoringSteps'],
+};
+
+const STAGE_III_QUESTION_PROMPT_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    number: { type: Type.INTEGER },
+    level: { type: Type.STRING },
+    points: { type: Type.STRING },
+    prompt: { type: Type.STRING },
+  },
+  required: ['number', 'level', 'points', 'prompt'],
+};
+
+const STAGE_IV_READING_ANSWER_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    number: { type: Type.INTEGER },
+    answerLines: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    scoringSteps: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+  },
+  required: ['number', 'answerLines', 'scoringSteps'],
 };
 
 const PARAGRAPH_ANSWER_SCHEMA = {
@@ -728,6 +798,77 @@ const ESSAY_ANSWER_SCHEMA = {
   ],
 };
 
+const STAGE_III_EXAM_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    passageTitle: { type: Type.STRING },
+    passageParagraphs: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    passageSource: { type: Type.STRING },
+    questions: {
+      type: Type.ARRAY,
+      items: STAGE_III_QUESTION_PROMPT_SCHEMA,
+    },
+    question1Lead: {
+      type: Type.STRING,
+      description:
+        'Để chuỗi rỗng "" nếu đi thẳng vào lệnh hỏi. Nếu có phần dẫn thì chỉ ghi câu trích dẫn/nhận định, TUYỆT ĐỐI KHÔNG ghi "Viết đoạn văn nghị luận (khoảng 200 chữ)" ở đây.',
+    },
+    question1Prompt: {
+      type: Type.STRING,
+      description:
+        'Câu lệnh hỏi hoàn chỉnh duy nhất của Câu 1: "Viết đoạn văn nghị luận (khoảng 200 chữ)..."',
+    },
+    question2Lead: {
+      type: Type.STRING,
+      description:
+        'Để chuỗi rỗng "" hoặc chỉ ghi câu trích dẫn/bối cảnh dẫn dắt. TUYỆT ĐỐI KHÔNG ghi "Viết bài văn nghị luận (khoảng 600 chữ)" ở đây.',
+    },
+    question2Prompt: {
+      type: Type.STRING,
+      description:
+        'Câu lệnh hỏi hoàn chỉnh duy nhất của Câu 2: "Viết bài văn nghị luận (khoảng 600 chữ)..."',
+    },
+  },
+  required: [
+    'passageTitle',
+    'passageParagraphs',
+    'passageSource',
+    'questions',
+    'question1Lead',
+    'question1Prompt',
+    'question2Lead',
+    'question2Prompt',
+  ],
+};
+
+const STAGE_IV_ANSWERS_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    readingAnswers: {
+      type: Type.ARRAY,
+      items: STAGE_IV_READING_ANSWER_SCHEMA,
+    },
+    paragraphAnswer: PARAGRAPH_ANSWER_SCHEMA,
+    essayAnswer: ESSAY_ANSWER_SCHEMA,
+  },
+  required: ['readingAnswers', 'paragraphAnswer', 'essayAnswer'],
+};
+
+const STAGE_V_RUBRIC_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    rubricIssueDescM4: {
+      type: Type.STRING,
+      description:
+        'Mô tả Mức 4 của tiêu chí "Xác định đúng vấn đề nghị luận (0,25 điểm)" ở Câu 1 Rubric, khớp chính xác với yêu cầu Câu 1 phần Viết.',
+    },
+  },
+  required: ['rubricIssueDescM4'],
+};
+
 const FULL_EXAM_SCHEMA = {
   type: Type.OBJECT,
   properties: {
@@ -786,6 +927,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
 
   const body = await parseRequestBody(req);
   const {
+    step,
     grade,
     genreLabel,
     knttLessonRef,
@@ -797,6 +939,13 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     topicHint,
     customPassage,
     customPassageSource,
+    passageTitle,
+    passageParagraphs,
+    readingQuestions,
+    question1Prompt,
+    question2Prompt,
+    paragraphAnswer,
+    essayAnswer,
   } = body;
 
   if (!grade || !genreLabel) {
@@ -835,6 +984,136 @@ Nguồn gốc giáo viên cung cấp: ${customPassageSource?.trim() || '(Chú th
 - Có chú thích nguồn gốc rõ ràng đặt trong ngoặc đơn ở trường passageSource.
 - TUYỆT ĐỐI KHÔNG lấy các tác phẩm đã có trong SGK Ngữ văn 10, 11, 12 bộ Kết nối tri thức với cuộc sống.`;
 
+  // ==================== LUỒNG III: III. ĐỀ KIỂM TRA ====================
+  if (step === 'exam_III') {
+    const promptIII = `Bạn là chuyên gia khảo thí môn Ngữ văn THPT của Bộ GD&ĐT (CTGDPT 2018, SGK Kết nối tri thức với cuộc sống).
+Hãy biên soạn RIÊNG MỤC "III. ĐỀ KIỂM TRA" cho môn Ngữ văn Lớp ${grade} (KNTT), bám sát Bản đặc tả ở Luồng II:
+
+1. MẠCH NỘI DUNG ĐỌC HIỂU:
+- ${machNoiDungDoc || genreLabel}
+${topicHint?.trim() ? `- Định hướng chủ đề / tác giả / vấn đề giáo viên mong muốn: ${topicHint.trim()}` : ''}
+
+2. YÊU CẦU NGỮ LIỆU:
+${passageInstruction}
+
+3. CẤU TRÚC 5 CÂU HỎI ĐỌC HIỂU (4,0 điểm) — DÙNG ĐÚNG ĐỘNG TỪ ĐO LƯỜNG MỨC ĐỘ NHẬN THỨC CTGDPT 2018:
+- Câu 1 (Nhận biết — "0,5" điểm): Chọn 01 chỉ báo trong nhóm Nhận biết: ${(nhanBietIndicators || []).join(' | ')}
+- Câu 2 (Nhận biết — "0,5" điểm): Chọn 01 chỉ báo khác trong nhóm Nhận biết.
+- Câu 3 (Thông hiểu — "1,0" điểm): Chọn 01 chỉ báo trong nhóm Thông hiểu: ${(thongHieuIndicators || []).join(' | ')}
+- Câu 4 (Thông hiểu — "1,0" điểm): Chọn 01 chỉ báo khác trong nhóm Thông hiểu.
+- Câu 5 (Vận dụng — "1,0" điểm): Chọn 01 chỉ báo trong nhóm Vận dụng: ${(vanDungIndicators || []).join(' | ')}
+
+4. YÊU CẦU PHẦN II. VIẾT (6,0 điểm):
+${writingInstruction}
+Lưu ý: question1Lead và question2Lead để rỗng "" nếu không có câu trích dẫn dẫn dắt; tuyệt đối KHÔNG lặp lại cụm từ "Viết đoạn văn nghị luận (khoảng 200 chữ)" hay "Viết bài văn nghị luận (khoảng 600 chữ)" ở trường Lead.`;
+
+    await streamJsonResponse(
+      res,
+      (model) =>
+        ai.models.generateContentStream({
+          model,
+          contents: promptIII,
+          config: {
+            ...(model === 'gemini-4-hydrogen'
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            systemInstruction:
+              'Chuyên gia biên soạn đề thi Ngữ văn THPT chuẩn Bộ GD&ĐT (CTGDPT 2018, SGK KNTT). Trả về JSON đúng schema cho mục III. Đề kiểm tra.',
+            responseMimeType: 'application/json',
+            responseSchema: STAGE_III_EXAM_SCHEMA,
+          },
+        }),
+      'Luồng III: Đang tuyển chọn ngữ liệu ngoài SGK và biên soạn 7 câu hỏi Đề kiểm tra...'
+    );
+    return;
+  }
+
+  // ==================== LUỒNG IV: IV. ĐÁP ÁN VÀ HƯỚNG DẪN CHẤM ====================
+  if (step === 'answers_IV') {
+    const passageText = Array.isArray(passageParagraphs) ? passageParagraphs.join('\n\n') : '';
+    const qListText = Array.isArray(readingQuestions)
+      ? readingQuestions
+          .map(
+            (q: { number?: number; points?: string; level?: string; prompt?: string }, idx: number) =>
+              `Câu ${q.number ?? idx + 1} (${q.points ?? (idx < 2 ? '0,5' : '1,0')} điểm - ${q.level ?? ''}): ${q.prompt ?? ''}`
+          )
+          .join('\n')
+      : '';
+
+    const promptIV = `Bạn là chuyên gia khảo thí môn Ngữ văn THPT của Bộ GD&ĐT.
+Dựa trên CHÍNH XÁC Đề kiểm tra đã được tạo và lưu ở Luồng III dưới đây, hãy biên soạn MỤC "IV. ĐÁP ÁN VÀ HƯỚNG DẪN CHẤM" đầy đủ, chi tiết, chuẩn xác:
+
+NGỮ LIỆU ĐỌC HIỂU: "${passageTitle || ''}"
+${passageText}
+
+5 CÂU HỎI ĐỌC HIỂU (4,0 điểm):
+${qListText}
+
+2 CÂU HỎI PHẦN II. VIẾT (6,0 điểm):
+- Câu 1 (2,0 điểm): ${question1Prompt || ''}
+- Câu 2 (4,0 điểm): ${question2Prompt || ''}
+
+YÊU CẦU BIÊN SOẠN ĐÁP ÁN (MỤC IV):
+1. readingAnswers: Đủ 5 câu hỏi Đọc hiểu (number từ 1 đến 5). Mỗi câu có answerLines (trúng ý, bám sát ngữ liệu) và scoringSteps (chia thang điểm chi tiết 0,5 / 0,25 / 0,0 cho Câu 1-2 và 1,0 / 0,5 / 0,25 / 0,0 cho Câu 3-5).
+2. paragraphAnswer: Điền đầy đủ nội dung cụ thể cho Ý 1 (1.1 chủ đề, 1.2 chi tiết, 1.3 thông điệp) và Ý 2 (2.1 đặc trưng thể loại, 2.2 ngôn ngữ giọng điệu, 2.3 tác dụng) cùng rubricIssueDescM4.
+3. essayAnswer: Điền đầy đủ 27 tiểu mục từ Mở bài, Kết bài, b2.1 (4 ý), b2.2.1 (ý 1->5.2), b2.2.2 (ý 1->6.2), b2.3 (ý 1->4 & nội dung), b2.4 (ý 1->2). Không để dấu ba chấm "...".`;
+
+    await streamJsonResponse(
+      res,
+      (model) =>
+        ai.models.generateContentStream({
+          model,
+          contents: promptIV,
+          config: {
+            ...(model === 'gemini-4-hydrogen'
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            systemInstruction:
+              'Chuyên gia khảo thí Ngữ văn THPT Bộ GD&ĐT. Biên soạn Đáp án và Hướng dẫn chấm (Mục IV) đầy đủ, súc tích, không chứa dấu "...".',
+            responseMimeType: 'application/json',
+            responseSchema: STAGE_IV_ANSWERS_SCHEMA,
+          },
+        }),
+      'Luồng IV: Đang biên soạn Đáp án 5 câu Đọc hiểu và 27 tiểu mục Hướng dẫn chấm phần Viết...'
+    );
+    return;
+  }
+
+  // ==================== LUỒNG V: V. RUBRIC CHẤM ĐIỂM PHẦN II. VIẾT ====================
+  if (step === 'rubric_V') {
+    const promptV = `Bạn là chuyên gia khảo thí môn Ngữ văn THPT của Bộ GD&ĐT.
+Dựa trên Đề kiểm tra (Luồng III) và Đáp án (Luồng IV) đã lưu:
+- Văn bản đọc hiểu: "${passageTitle || ''}"
+- Câu 1 Viết (2,0 điểm): ${question1Prompt || ''}
+- Vấn đề nghị luận Câu 1 trong Đáp án: ${paragraphAnswer?.issueIdentification || ''}
+- Ý 1.1 -> 1.3 Câu 1: ${paragraphAnswer?.y1_1_chuDe || ''} | ${paragraphAnswer?.y1_2_chiTiet || ''} | ${paragraphAnswer?.y1_3_thongDiep || ''}
+- Câu 2 Viết (4,0 điểm): ${question2Prompt || ''}
+- Vấn đề nghị luận Câu 2 trong Đáp án: ${essayAnswer?.issueIdentification || ''}
+
+Hãy cụ thể hóa mô tả Mức 4 cho tiêu chí "Xác định đúng vấn đề nghị luận (0,25 điểm)" của Câu 1 trong bảng "V. RUBRIC CHẤM ĐIỂM PHẦN II. VIẾT" (trường rubricIssueDescM4) sao cho khớp tuyệt đối với Đáp án Câu 1 và chuẩn khung Rubric của Bộ GD&ĐT.`;
+
+    await streamJsonResponse(
+      res,
+      (model) =>
+        ai.models.generateContentStream({
+          model,
+          contents: promptV,
+          config: {
+            ...(model === 'gemini-4-hydrogen'
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            systemInstruction:
+              'Chuyên gia khảo thí Ngữ văn THPT Bộ GD&ĐT. Cụ thể hóa mô tả Rubric Mục V chính xác, ngắn gọn, chuẩn mực.',
+            responseMimeType: 'application/json',
+            responseSchema: STAGE_V_RUBRIC_SCHEMA,
+          },
+        }),
+      'Luồng V: Đang cụ thể hóa bảng Rubric chấm điểm phần Viết và đối soát 9 tiêu chí I–V...'
+    );
+    return;
+  }
+
+  // ==================== FALLBACK: FULL EXAM ====================
   const prompt = `Bạn là chuyên gia khảo thí và biên soạn đề thi môn Ngữ văn THPT của Bộ Giáo dục và Đào tạo Việt Nam, am hiểu sâu sắc Chương trình GDPT 2018 và bộ sách giáo khoa Kết nối tri thức với cuộc sống (KNTT).
 
 Hãy biên soạn một ĐỀ KIỂM TRA VÀ ĐÁP ÁN HƯỚNG DẪN CHẤM HOÀN CHỈNH cho môn Ngữ văn Lớp ${grade} (KNTT), bám sát TUYỆT ĐỐI cấu trúc mới nhất của Bộ GD&ĐT (mẫu Đề 54):

@@ -18,7 +18,7 @@ import {
 } from 'docx';
 import { saveAs } from 'file-saver';
 import { ExamDocument } from '../types/exam';
-import { sanitizeExamDocument } from './wordCount';
+import { extractExamNumber, sanitizeExamDocument } from './wordCount';
 
 export type DocxExportMode = 'full' | 'exam_only' | 'answers_only';
 
@@ -185,7 +185,7 @@ function buildDocumentHeaderBlock(exam: ExamDocument): (Paragraph | Table)[] {
   if (exam.examCode.trim()) {
     blocks.push(
       new Table({
-        width: { size: 18, type: WidthType.PERCENTAGE },
+        width: { size: 22, type: WidthType.PERCENTAGE },
         rows: [
           new TableRow({
             children: [
@@ -1629,7 +1629,7 @@ function buildSectionVRubric(exam: ExamDocument): (Paragraph | Table)[] {
 export async function exportExamToDocx(
   rawExam: ExamDocument,
   mode: DocxExportMode
-): Promise<void> {
+): Promise<string> {
   const exam = sanitizeExamDocument(rawExam);
   const portraitProps = {
     page: {
@@ -1718,18 +1718,16 @@ export async function exportExamToDocx(
   });
 
   const blob = await Packer.toBlob(doc);
-  const safeCode = (exam.examCode || 'DE_NGU_VAN')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-zA-Z0-9]+/g, '_')
-    .replace(/^_|_$/g, '');
+  const examNum = extractExamNumber(exam.examCode) ?? 1;
+  const baseName = `${exam.grade}Deso${examNum}`;
 
-  const suffix =
+  const fileName =
     mode === 'exam_only'
-      ? 'DE_THI'
+      ? `${baseName}_DeThi.docx`
       : mode === 'answers_only'
-        ? 'DAP_AN_RUBRIC'
-        : 'TRON_BO_MA_TRAN_DE_HDC';
+        ? `${baseName}_DapAn.docx`
+        : `${baseName}.docx`;
 
-  saveAs(blob, `${safeCode}_NguVan${exam.grade}_KNTT_${suffix}_TT30.docx`);
+  saveAs(blob, fileName);
+  return fileName;
 }

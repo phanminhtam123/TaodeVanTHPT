@@ -10,13 +10,16 @@ import {
   FileDown,
   Loader2,
   Printer,
+  RotateCcw,
   Wand2,
 } from 'lucide-react';
 import {
   DocSectionView,
   ExamDocument,
+  ExamPipelineState,
   GenerateExamRequest,
   GradeLevel,
+  PipelineStageId,
   RegenerateTarget,
   WritingPairing,
 } from './types/exam';
@@ -30,27 +33,44 @@ import { GeneratorPanel } from './components/GeneratorPanel';
 import { EditorPanel } from './components/EditorPanel';
 import { SavedLibraryPanel } from './components/SavedLibraryPanel';
 import { QualityCheckBar } from './components/QualityCheckBar';
+import { PipelineTracker } from './components/PipelineTracker';
 import { DocxExportMode, exportExamToDocx } from './utils/exportDocx';
 import {
   validateCompleteExamDocument,
   validatePreGenerationRequest,
 } from './utils/examValidator';
 import {
+  PIPELINE_STAGE_ORDER,
+  clearPipelineState,
+  commitNextGeneratedExamNumber,
   countVietnameseWords,
+  createInitialPipelineState,
   deleteExamFromStorage,
   exportSavedExamsAsJson,
   importExamsToStorage,
+  isAutoOrSampleExamCode,
   loadActiveDraft,
+  loadPipelineState,
   loadSavedExams,
   sanitizeExamDocument,
   saveActiveDraft,
   saveExamToStorage,
+  savePipelineState,
 } from './utils/wordCount';
 
 type LeftMode = 'generate' | 'edit' | 'library';
 
 export default function App() {
-  const [exam, setExam] = useState<ExamDocument>(() => loadActiveDraft() ?? SAMPLE_EXAM_DE_54);
+  const [pipelineState, setPipelineState] = useState<ExamPipelineState | null>(() =>
+    loadPipelineState()
+  );
+  const [exam, setExam] = useState<ExamDocument>(() => {
+    const existingPipeline = loadPipelineState();
+    if (existingPipeline && existingPipeline.isActive && existingPipeline.partialExam) {
+      return existingPipeline.partialExam;
+    }
+    return loadActiveDraft() ?? SAMPLE_EXAM_DE_54;
+  });
   const [leftMode, setLeftMode] = useState<LeftMode>('generate');
   const [activeSection, setActiveSection] = useState<DocSectionView>('all');
   const [showRedGuides, setShowRedGuides] = useState<boolean>(false);
@@ -89,7 +109,7 @@ export default function App() {
     setToastMessage(msg);
     window.setTimeout(() => {
       setToastMessage((prev) => (prev === msg ? null : prev));
-    }, 3500);
+    }, 3800);
   };
 
   /** Reads either streaming NDJSON progress lines or a standard JSON response safely */
@@ -114,7 +134,7 @@ export default function App() {
         throw new Error(serverErrorMsg);
       }
       throw new Error(
-        `Kết nối máy chủ bị gián đoạn (${response.status}). Vui lòng thử bấm tạo đề lại.`
+        `Kết nối máy chủ bị gián đoạn (${response.status}). Vui lòng bấm "Tạo lại & Tiếp tục" để chạy tiếp luồng này.`
       );
     }
 
@@ -143,7 +163,7 @@ export default function App() {
           if (msg.type === 'progress' && msg.stage && onProgress) {
             onProgress(msg.stage);
           } else if (msg.type === 'error') {
-            throw new Error(msg.error || 'Không thể tạo nội dung đề thi lúc này.');
+            throw new Error(msg.error || 'Không thể tạo nội dung luồng này lúc này.');
           } else if (msg.type === 'result' && msg.data !== undefined) {
             finalData = msg.data;
           }
@@ -158,7 +178,7 @@ export default function App() {
             error?: string;
           };
           if (msg.type === 'error') {
-            throw new Error(msg.error || 'Không thể tạo nội dung đề thi lúc này.');
+            throw new Error(msg.error || 'Không thể tạo nội dung luồng này lúc này.');
           }
           if (msg.type === 'result' && msg.data !== undefined) {
             finalData = msg.data;
@@ -171,7 +191,7 @@ export default function App() {
       }
 
       if (finalData === null) {
-        throw new Error('Luồng phản hồi bị ngắt trước khi hoàn tất. Vui lòng thử lại.');
+        throw new Error('Luồng phản hồi bị ngắt trước khi hoàn tất. Vui lòng bấm "Tạo lại & Tiếp tục".');
       }
       return finalData;
     }
@@ -188,7 +208,7 @@ export default function App() {
         throw e;
       }
       throw new Error(
-        'Máy chủ trả về phản hồi không đúng định dạng (có thể do quá thời gian chờ). Vui lòng thử lại.'
+        'Máy chủ trả về phản hồi không đúng định dạng (có thể do quá thời gian chờ). Vui lòng bấm "Tạo lại & Tiếp tục".'
       );
     }
   }
@@ -204,6 +224,17 @@ export default function App() {
     () => validateCompleteExamDocument(exam),
     [exam]
   );
+
+  const incompleteStageId: PipelineStageId | null = useMemo(() => {
+    if (!pipelineState || !pipelineState.isActive || pipelineState.isCompletedAll) return null;
+    for (const id of PIPELINE_STAGE_ORDER) {
+      const st = pipelineState.stages[id];
+      if (st && st.status !== 'completed') {
+        return id;
+      }
+    }
+    return null;
+  }, [pipelineState]);
 
   const handleSyncSelectionSpec = (
     nextGrade: GradeLevel,
@@ -237,6 +268,417 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  /**
+   * Executes the 5-stage exam generation pipeline from `startStage` ('I' | 'II' | 'III' | 'IV' | 'V')
+   * through 'V', persisting state to localStorage after every single completed stage.
+   */
+  const executePipelineStages = async (
+    startStage: PipelineStageId,
+    baseState: ExamPipelineState
+  ) => {
+    setIsGenerating(true);
+    setErrorMessage(null);
+
+    const startIndex = PIPELINE_STAGE_ORDER.indexOf(startStage);
+    let workingState: ExamPipelineState = {
+      ...baseState,
+      isActive: true,
+      failedStageId: null,
+      stages: { ...baseState.stages },
+      partialExam: sanitizeExamDocument(baseState.partialExam),
+    };
+
+    const req = workingState.request;
+    const genre = getGenreById(req.genreId);
+    const nextSpec = buildSpecFromSelection(genre, req.writingPairing);
+    const apiUrl = new URL('api/generate-exam', window.location.href).toString();
+
+    try {
+      for (let i = startIndex; i < PIPELINE_STAGE_ORDER.length; i++) {
+        const stageId = PIPELINE_STAGE_ORDER[i];
+
+        // Mark current stage as 'running' and persist
+        workingState = {
+          ...workingState,
+          currentStageId: stageId,
+          failedStageId: null,
+          stages: {
+            ...workingState.stages,
+            [stageId]: {
+              ...workingState.stages[stageId],
+              status: 'running',
+              error: undefined,
+            },
+          },
+          updatedAt: new Date().toISOString(),
+        };
+        setPipelineState(workingState);
+        savePipelineState(workingState);
+
+        try {
+          if (stageId === 'I') {
+            setGenerationStage(
+              'Luồng I/V: Đang thiết lập Ma trận đề kiểm tra (7 câu hỏi · 3 cấp độ tư duy)...'
+            );
+            await new Promise((r) => setTimeout(r, 220));
+
+            const updatedExamAfterI: ExamDocument = sanitizeExamDocument({
+              ...workingState.partialExam,
+              updatedAt: new Date().toISOString(),
+              departmentName: req.departmentName,
+              schoolName: req.schoolName,
+              examTitle: req.examTitle,
+              subjectName: 'NGỮ VĂN',
+              schoolYear: req.schoolYear,
+              durationMinutes: req.durationMinutes,
+              grade: req.grade,
+              genreId: genre.id,
+              writingPairing: req.writingPairing,
+            });
+
+            workingState = {
+              ...workingState,
+              partialExam: updatedExamAfterI,
+              stages: {
+                ...workingState.stages,
+                I: {
+                  ...workingState.stages.I,
+                  status: 'completed',
+                  savedAt: new Date().toISOString(),
+                  error: undefined,
+                },
+              },
+              updatedAt: new Date().toISOString(),
+            };
+            setExam(updatedExamAfterI);
+            setPipelineState(workingState);
+            savePipelineState(workingState);
+          } else if (stageId === 'II') {
+            setGenerationStage(
+              'Luồng II/V: Đang đồng bộ Bản đặc tả ma trận & chỉ báo đọc hiểu ngoài SGK (KNTT)...'
+            );
+            await new Promise((r) => setTimeout(r, 220));
+
+            const updatedExamAfterII: ExamDocument = sanitizeExamDocument({
+              ...workingState.partialExam,
+              updatedAt: new Date().toISOString(),
+              spec: nextSpec,
+              reading: {
+                ...workingState.partialExam.reading,
+                docHieuEvalCriteria: [...genre.docHieuEvalCriteria],
+              },
+            });
+
+            workingState = {
+              ...workingState,
+              partialExam: updatedExamAfterII,
+              stages: {
+                ...workingState.stages,
+                II: {
+                  ...workingState.stages.II,
+                  status: 'completed',
+                  savedAt: new Date().toISOString(),
+                  error: undefined,
+                },
+              },
+              updatedAt: new Date().toISOString(),
+            };
+            setExam(updatedExamAfterII);
+            setPipelineState(workingState);
+            savePipelineState(workingState);
+          } else if (stageId === 'III') {
+            setGenerationStage(
+              'Luồng III/V: Đang tuyển chọn ngữ liệu ngoài SGK (≤ 1300 chữ) và biên soạn 7 câu hỏi Đề kiểm tra...'
+            );
+
+            const responseIII = await fetch(apiUrl, {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                step: 'exam_III',
+                grade: req.grade,
+                genreLabel: genre.label,
+                knttLessonRef: genre.knttLessonRef,
+                machNoiDungDoc: nextSpec.machNoiDungDoc,
+                nhanBietIndicators: nextSpec.nhanBietIndicators,
+                thongHieuIndicators: nextSpec.thongHieuIndicators,
+                vanDungIndicators: nextSpec.vanDungIndicators,
+                writingPairing: req.writingPairing,
+                topicHint: req.topicHint,
+                customPassage: req.customPassage,
+                customPassageSource: req.customPassageSource,
+              }),
+            });
+
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const dataIII = await readApiStreamOrJson<any>(responseIII, (stage) =>
+              setGenerationStage(stage)
+            );
+
+            const normalizedQuestionsIII = (dataIII.questions || []).slice(0, 5).map(
+              (
+                q: {
+                  number?: number;
+                  level?: string;
+                  points?: string;
+                  prompt?: string;
+                },
+                idx: number
+              ) => {
+                const num = (idx + 1) as 1 | 2 | 3 | 4 | 5;
+                const level: 'Nhận biết' | 'Thông hiểu' | 'Vận dụng' =
+                  num <= 2 ? 'Nhận biết' : num <= 4 ? 'Thông hiểu' : 'Vận dụng';
+                const points = num <= 2 ? '0,5' : '1,0';
+                const prevQ = workingState.partialExam.reading.questions[idx];
+                return {
+                  number: num,
+                  level,
+                  points,
+                  prompt: q.prompt || prevQ?.prompt || '',
+                  answerLines: prevQ?.answerLines || [
+                    '- Đang chờ biên soạn Đáp án chi tiết tại Luồng IV.',
+                  ],
+                  scoringSteps: prevQ?.scoringSteps || [
+                    num <= 2
+                      ? 'Trả lời đúng như Đáp án: 0,5 điểm'
+                      : 'Trả lời đầy đủ, sâu sắc như Đáp án: 1,0 điểm',
+                  ],
+                };
+              }
+            );
+
+            const updatedExamAfterIII: ExamDocument = sanitizeExamDocument({
+              ...workingState.partialExam,
+              updatedAt: new Date().toISOString(),
+              reading: {
+                ...workingState.partialExam.reading,
+                passageTitle: dataIII.passageTitle || '',
+                passageParagraphs: Array.isArray(dataIII.passageParagraphs)
+                  ? dataIII.passageParagraphs
+                  : [],
+                passageSource: dataIII.passageSource || '',
+                docHieuEvalCriteria: [...genre.docHieuEvalCriteria],
+                questions:
+                  normalizedQuestionsIII.length === 5
+                    ? normalizedQuestionsIII
+                    : workingState.partialExam.reading.questions,
+              },
+              writing: {
+                question1Lead: dataIII.question1Lead || '',
+                question1Prompt: dataIII.question1Prompt || '',
+                question2Lead: dataIII.question2Lead || '',
+                question2Prompt: dataIII.question2Prompt || '',
+              },
+            });
+
+            workingState = {
+              ...workingState,
+              partialExam: updatedExamAfterIII,
+              stages: {
+                ...workingState.stages,
+                III: {
+                  ...workingState.stages.III,
+                  status: 'completed',
+                  savedAt: new Date().toISOString(),
+                  error: undefined,
+                },
+              },
+              updatedAt: new Date().toISOString(),
+            };
+            setExam(updatedExamAfterIII);
+            setPipelineState(workingState);
+            savePipelineState(workingState);
+            showToast('Đã hoàn thành và lưu Luồng III (Đề kiểm tra). Đang chuyển sang Luồng IV...');
+          } else if (stageId === 'IV') {
+            setGenerationStage(
+              'Luồng IV/V: Đang biên soạn Đáp án 5 câu Đọc hiểu và 27 tiểu mục Hướng dẫn chấm phần Viết...'
+            );
+
+            const savedExamIII = workingState.partialExam;
+            const responseIV = await fetch(apiUrl, {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                step: 'answers_IV',
+                grade: req.grade,
+                genreLabel: genre.label,
+                writingPairing: req.writingPairing,
+                passageTitle: savedExamIII.reading.passageTitle,
+                passageParagraphs: savedExamIII.reading.passageParagraphs,
+                readingQuestions: savedExamIII.reading.questions,
+                question1Prompt: savedExamIII.writing.question1Prompt,
+                question2Prompt: savedExamIII.writing.question2Prompt,
+              }),
+            });
+
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const dataIV = await readApiStreamOrJson<any>(responseIV, (stage) =>
+              setGenerationStage(stage)
+            );
+
+            const answerList = Array.isArray(dataIV.readingAnswers) ? dataIV.readingAnswers : [];
+            const mergedReadingQuestions = savedExamIII.reading.questions.map((q, idx) => {
+              const matched =
+                answerList.find((a: { number?: number }) => a.number === q.number) ||
+                answerList[idx] ||
+                {};
+              return {
+                ...q,
+                answerLines:
+                  Array.isArray(matched.answerLines) && matched.answerLines.length > 0
+                    ? matched.answerLines
+                    : q.answerLines,
+                scoringSteps:
+                  Array.isArray(matched.scoringSteps) && matched.scoringSteps.length > 0
+                    ? matched.scoringSteps
+                    : q.scoringSteps,
+              };
+            });
+
+            const updatedExamAfterIV: ExamDocument = sanitizeExamDocument({
+              ...savedExamIII,
+              updatedAt: new Date().toISOString(),
+              reading: {
+                ...savedExamIII.reading,
+                questions: mergedReadingQuestions,
+              },
+              answers: {
+                paragraph: dataIV.paragraphAnswer || savedExamIII.answers.paragraph,
+                essay: dataIV.essayAnswer || savedExamIII.answers.essay,
+              },
+            });
+
+            workingState = {
+              ...workingState,
+              partialExam: updatedExamAfterIV,
+              stages: {
+                ...workingState.stages,
+                IV: {
+                  ...workingState.stages.IV,
+                  status: 'completed',
+                  savedAt: new Date().toISOString(),
+                  error: undefined,
+                },
+              },
+              updatedAt: new Date().toISOString(),
+            };
+            setExam(updatedExamAfterIV);
+            setPipelineState(workingState);
+            savePipelineState(workingState);
+            showToast('Đã hoàn thành và lưu Luồng IV (Đáp án & HDC). Đang chuyển sang Luồng V...');
+          } else if (stageId === 'V') {
+            setGenerationStage(
+              'Luồng V/V: Đang cụ thể hóa bảng Rubric chấm điểm phần Viết & hoàn tất hồ sơ I–V...'
+            );
+
+            const savedExamIV = workingState.partialExam;
+            const responseV = await fetch(apiUrl, {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                step: 'rubric_V',
+                grade: req.grade,
+                genreLabel: genre.label,
+                writingPairing: req.writingPairing,
+                passageTitle: savedExamIV.reading.passageTitle,
+                question1Prompt: savedExamIV.writing.question1Prompt,
+                question2Prompt: savedExamIV.writing.question2Prompt,
+                paragraphAnswer: savedExamIV.answers.paragraph,
+                essayAnswer: savedExamIV.answers.essay,
+              }),
+            });
+
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const dataV = await readApiStreamOrJson<any>(responseV, (stage) =>
+              setGenerationStage(stage)
+            );
+
+            const assignedExamCode = isAutoOrSampleExamCode(req.examCode)
+              ? `ĐỀ SỐ ${commitNextGeneratedExamNumber()}`
+              : req.examCode.trim();
+
+            const completedExamV: ExamDocument = sanitizeExamDocument({
+              ...savedExamIV,
+              examCode: assignedExamCode,
+              updatedAt: new Date().toISOString(),
+              answers: {
+                ...savedExamIV.answers,
+                paragraph: {
+                  ...savedExamIV.answers.paragraph,
+                  rubricIssueDescM4:
+                    dataV?.rubricIssueDescM4 ||
+                    savedExamIV.answers.paragraph.rubricIssueDescM4,
+                },
+              },
+            });
+
+            workingState = {
+              ...workingState,
+              isCompletedAll: true,
+              currentStageId: null,
+              failedStageId: null,
+              assignedExamCode,
+              partialExam: completedExamV,
+              stages: {
+                ...workingState.stages,
+                V: {
+                  ...workingState.stages.V,
+                  status: 'completed',
+                  savedAt: new Date().toISOString(),
+                  error: undefined,
+                },
+              },
+              updatedAt: new Date().toISOString(),
+            };
+
+            setExam(completedExamV);
+            setPipelineState(workingState);
+            savePipelineState(workingState);
+            const updatedSaved = saveExamToStorage(completedExamV);
+            setSavedExams(updatedSaved);
+            showToast(
+              `Đã hoàn thành trọn vẹn 5 luồng (I → V) và lưu ${assignedExamCode} thành công!`
+            );
+          }
+        } catch (stageErr) {
+          const errMsg =
+            stageErr instanceof Error
+              ? stageErr.message
+              : 'Đã xảy ra lỗi khi kết nối máy chủ ở luồng này.';
+
+          workingState = {
+            ...workingState,
+            isCompletedAll: false,
+            currentStageId: null,
+            failedStageId: stageId,
+            stages: {
+              ...workingState.stages,
+              [stageId]: {
+                ...workingState.stages[stageId],
+                status: 'error',
+                error: errMsg,
+              },
+            },
+            updatedAt: new Date().toISOString(),
+          };
+          setPipelineState(workingState);
+          savePipelineState(workingState);
+          setErrorMessage(
+            `Luồng ${stageId} gặp sự cố: ${errMsg} — Các luồng hoàn thành trước đó đã được lưu an toàn. Hãy bấm "Tạo lại Luồng ${stageId} & Tiếp tục đến V".`
+          );
+          setLeftMode('generate');
+          break;
+        }
+      }
+    } finally {
+      setIsGenerating(false);
+      setGenerationStage('');
+    }
+  };
+
   const handleGenerate = async (req: GenerateExamRequest) => {
     const preCheckError = validatePreGenerationRequest(req);
     if (preCheckError) {
@@ -244,121 +686,23 @@ export default function App() {
       return;
     }
 
-    setIsGenerating(true);
-    setGenerationStage('Đang kiểm tra tiêu chí & khởi tạo khung ma trận Bộ GD&ĐT...');
-    setErrorMessage(null);
-    const genre = getGenreById(req.genreId);
-    const nextSpec = buildSpecFromSelection(genre, req.writingPairing);
+    const freshPipeline = createInitialPipelineState(req, exam);
+    setPipelineState(freshPipeline);
+    savePipelineState(freshPipeline);
+    await executePipelineStages('I', freshPipeline);
+  };
 
-    try {
-      const apiUrl = new URL('api/generate-exam', window.location.href).toString();
-      const response = await fetch(apiUrl, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          grade: req.grade,
-          genreLabel: genre.label,
-          knttLessonRef: genre.knttLessonRef,
-          machNoiDungDoc: nextSpec.machNoiDungDoc,
-          nhanBietIndicators: nextSpec.nhanBietIndicators,
-          thongHieuIndicators: nextSpec.thongHieuIndicators,
-          vanDungIndicators: nextSpec.vanDungIndicators,
-          writingPairing: req.writingPairing,
-          topicHint: req.topicHint,
-          customPassage: req.customPassage,
-          customPassageSource: req.customPassageSource,
-        }),
-      });
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const generated = await readApiStreamOrJson<any>(response, (stage) =>
-        setGenerationStage(stage)
-      );
-
-      const normalizedQuestions = (generated.questions || []).slice(0, 5).map(
-        (
-          q: {
-            number?: number;
-            level?: string;
-            points?: string;
-            prompt?: string;
-            answerLines?: string[];
-            scoringSteps?: string[];
-          },
-          idx: number
-        ) => {
-          const num = (idx + 1) as 1 | 2 | 3 | 4 | 5;
-          const level: 'Nhận biết' | 'Thông hiểu' | 'Vận dụng' =
-            num <= 2 ? 'Nhận biết' : num <= 4 ? 'Thông hiểu' : 'Vận dụng';
-          const points = num <= 2 ? '0,5' : '1,0';
-          return {
-            number: num,
-            level,
-            points,
-            prompt: q.prompt || '',
-            answerLines: Array.isArray(q.answerLines) ? q.answerLines : [],
-            scoringSteps: Array.isArray(q.scoringSteps) ? q.scoringSteps : [],
-          };
-        }
-      );
-
-      const nextExam: ExamDocument = {
-        id: `exam-${Date.now()}`,
-        updatedAt: new Date().toISOString(),
-        departmentName: req.departmentName,
-        schoolName: req.schoolName,
-        examCode: req.examCode,
-        examTitle: req.examTitle,
-        subjectName: 'NGỮ VĂN',
-        schoolYear: req.schoolYear,
-        durationMinutes: req.durationMinutes,
-        grade: req.grade,
-        genreId: genre.id,
-        writingPairing: req.writingPairing,
-        spec: nextSpec,
-        reading: {
-          passageTitle: generated.passageTitle || '',
-          passageParagraphs: Array.isArray(generated.passageParagraphs)
-            ? generated.passageParagraphs
-            : [],
-          passageSource: generated.passageSource || '',
-          docHieuEvalCriteria: [...genre.docHieuEvalCriteria],
-          questions:
-            normalizedQuestions.length === 5
-              ? normalizedQuestions
-              : SAMPLE_EXAM_DE_54.reading.questions,
-        },
-        writing: {
-          question1Lead: generated.question1Lead || '',
-          question1Prompt: generated.question1Prompt || '',
-          question2Lead: generated.question2Lead || '',
-          question2Prompt: generated.question2Prompt || '',
-        },
-        answers: {
-          paragraph: generated.paragraphAnswer,
-          essay: generated.essayAnswer,
-        },
-      };
-
-      const sanitizedExam = sanitizeExamDocument(nextExam);
-      setExam(sanitizedExam);
-      const updatedSaved = saveExamToStorage(sanitizedExam);
-      setSavedExams(updatedSaved);
-      showToast('Đã tạo trọn bộ Ma trận, Đặc tả, Đề, Đáp án & Rubric thành công.');
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : 'Đã xảy ra lỗi khi kết nối máy chủ tạo đề.'
-      );
-      setLeftMode('generate');
-    } finally {
-      setIsGenerating(false);
-      setGenerationStage('');
-    }
+  const handleRetryAndContinue = async (startFromStage: PipelineStageId) => {
+    if (isGenerating || !pipelineState) return;
+    await executePipelineStages(startFromStage, pipelineState);
   };
 
   const handleQuickGenerate = async () => {
     if (isGenerating) return;
+    if (incompleteStageId && pipelineState) {
+      await executePipelineStages(incompleteStageId, pipelineState);
+      return;
+    }
     await handleGenerate({
       grade: exam.grade,
       genreId: exam.genreId,
@@ -486,17 +830,20 @@ export default function App() {
   };
 
   const handleExport = async (mode: DocxExportMode) => {
+    if (pipelineState && pipelineState.isActive && !pipelineState.isCompletedAll) {
+      setExportMenuOpen(false);
+      const targetStage = incompleteStageId || 'V';
+      const msg = `Bắt buộc phải hoàn thành đủ từ Luồng I đến Luồng V trước khi xuất file Word. Vui lòng bấm "Tạo lại Luồng ${targetStage} & Tiếp tục đến V".`;
+      setErrorMessage(msg);
+      showToast(msg);
+      return;
+    }
+
     setIsExporting(true);
     setExportMenuOpen(false);
     try {
-      await exportExamToDocx(exam, mode);
-      const label =
-        mode === 'exam_only'
-          ? 'Đề kiểm tra học sinh (.docx)'
-          : mode === 'answers_only'
-            ? 'Đáp án & Rubric (.docx)'
-            : 'Trọn bộ Ma trận – Đề – Đáp án – Rubric (.docx)';
-      showToast(`Đã xuất file ${label} chuẩn thể thức Nghị định 30.`);
+      const fileName = await exportExamToDocx(exam, mode);
+      showToast(`Đã xuất file ${fileName} chuẩn thể thức Nghị định 30.`);
     } catch {
       showToast('Có lỗi khi tạo file Word. Vui lòng thử lại.');
     } finally {
@@ -505,6 +852,13 @@ export default function App() {
   };
 
   const handleSaveCurrent = () => {
+    if (pipelineState && pipelineState.isActive && !pipelineState.isCompletedAll) {
+      const targetStage = incompleteStageId || 'V';
+      const msg = `Bắt buộc phải hoàn thành đủ từ Luồng I đến Luồng V để lưu bộ đề hoàn chỉnh. Hãy bấm "Tạo lại Luồng ${targetStage} & Tiếp tục đến V".`;
+      setErrorMessage(msg);
+      showToast(msg);
+      return;
+    }
     const next = saveExamToStorage(exam);
     setSavedExams(next);
     showToast('Đã lưu bộ đề vào kho cá nhân trên trình duyệt.');
@@ -517,6 +871,8 @@ export default function App() {
   };
 
   const handleLoadSampleDe54 = () => {
+    clearPipelineState();
+    setPipelineState(null);
     setExam({ ...SAMPLE_EXAM_DE_54, updatedAt: new Date().toISOString() });
     showToast('Đã khôi phục mẫu Đề 54 chuẩn Bộ GD&ĐT.');
   };
@@ -577,7 +933,7 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zone 3: Quick Generate + Export Actions */}
+          {/* Zone 3: Quick Generate / Resume + Export Actions */}
           <div className="flex shrink-0 items-center gap-2.5">
             <button
               type="button"
@@ -587,16 +943,24 @@ export default function App() {
             >
               {isGenerating ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : incompleteStageId ? (
+                <RotateCcw className="h-3.5 w-3.5" />
               ) : (
                 <Wand2 className="h-3.5 w-3.5" />
               )}
-              <span>{isGenerating ? 'Đang tạo đề...' : 'Tạo đề'}</span>
+              <span>
+                {isGenerating
+                  ? `Đang tạo Luồng ${pipelineState?.currentStageId || 'I'}→V...`
+                  : incompleteStageId
+                    ? `Tạo lại Luồng ${incompleteStageId} & Tiếp tục`
+                    : 'Tạo đề (I→V)'}
+              </span>
             </button>
 
             <div className="relative shrink-0" ref={exportMenuRef}>
               <button
                 type="button"
-                disabled={isExporting}
+                disabled={isExporting || isGenerating}
                 onClick={() => setExportMenuOpen((v) => !v)}
                 className="inline-flex items-center gap-2 rounded-lg bg-[#9B1C2E] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#7F1524] disabled:opacity-65 whitespace-nowrap shrink-0"
               >
@@ -609,55 +973,55 @@ export default function App() {
                 <ChevronDown className="h-3.5 w-3.5 opacity-85" />
               </button>
 
-            {exportMenuOpen && (
-              <div className="absolute right-0 mt-2 w-72 rounded-lg border border-[#E2E6EC] bg-white p-1.5 shadow-lg">
-                <button
-                  type="button"
-                  onClick={() => handleExport('full')}
-                  className="flex w-full items-start gap-2.5 rounded-md px-3 py-2.5 text-left transition-colors hover:bg-[#F6F7F9]"
-                >
-                  <FileCheck2 className="mt-0.5 h-4 w-4 shrink-0 text-[#9B1C2E]" />
-                  <div>
-                    <div className="text-xs font-semibold text-[#161C24]">
-                      Trọn bộ hồ sơ (Mục I – V)
+              {exportMenuOpen && (
+                <div className="absolute right-0 mt-2 w-72 rounded-lg border border-[#E2E6EC] bg-white p-1.5 shadow-lg">
+                  <button
+                    type="button"
+                    onClick={() => handleExport('full')}
+                    className="flex w-full items-start gap-2.5 rounded-md px-3 py-2.5 text-left transition-colors hover:bg-[#F6F7F9]"
+                  >
+                    <FileCheck2 className="mt-0.5 h-4 w-4 shrink-0 text-[#9B1C2E]" />
+                    <div>
+                      <div className="text-xs font-semibold text-[#161C24]">
+                        Trọn bộ hồ sơ (Mục I – V)
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[#64748B]">
+                        Ma trận, Đặc tả, Đề, Đáp án (dọc) & Rubric (ngang) chuẩn NĐ30
+                      </div>
                     </div>
-                    <div className="mt-0.5 text-[11px] text-[#64748B]">
-                      Ma trận, Đặc tả, Đề, Đáp án (dọc) & Rubric (ngang) chuẩn NĐ30
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExport('exam_only')}
+                    className="flex w-full items-start gap-2.5 rounded-md px-3 py-2.5 text-left transition-colors hover:bg-[#F6F7F9]"
+                  >
+                    <Download className="mt-0.5 h-4 w-4 shrink-0 text-[#334155]" />
+                    <div>
+                      <div className="text-xs font-semibold text-[#161C24]">
+                        Riêng Đề thi phát học sinh
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[#64748B]">
+                        Có tiêu đề Sở/Trường, thời gian {exam.durationMinutes} phút, sạch đáp án
+                      </div>
                     </div>
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleExport('exam_only')}
-                  className="flex w-full items-start gap-2.5 rounded-md px-3 py-2.5 text-left transition-colors hover:bg-[#F6F7F9]"
-                >
-                  <Download className="mt-0.5 h-4 w-4 shrink-0 text-[#334155]" />
-                  <div>
-                    <div className="text-xs font-semibold text-[#161C24]">
-                      Riêng Đề thi phát học sinh
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExport('answers_only')}
+                    className="flex w-full items-start gap-2.5 rounded-md px-3 py-2.5 text-left transition-colors hover:bg-[#F6F7F9]"
+                  >
+                    <Download className="mt-0.5 h-4 w-4 shrink-0 text-[#334155]" />
+                    <div>
+                      <div className="text-xs font-semibold text-[#161C24]">
+                        Riêng Đáp án & Rubric chấm
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[#64748B]">
+                        Gồm mục IV (Hướng dẫn chấm) và mục V (Rubric khổ ngang)
+                      </div>
                     </div>
-                    <div className="mt-0.5 text-[11px] text-[#64748B]">
-                      Có tiêu đề Sở/Trường, thời gian {exam.durationMinutes} phút, sạch đáp án
-                    </div>
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleExport('answers_only')}
-                  className="flex w-full items-start gap-2.5 rounded-md px-3 py-2.5 text-left transition-colors hover:bg-[#F6F7F9]"
-                >
-                  <Download className="mt-0.5 h-4 w-4 shrink-0 text-[#334155]" />
-                  <div>
-                    <div className="text-xs font-semibold text-[#161C24]">
-                      Riêng Đáp án & Rubric chấm
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-[#64748B]">
-                      Gồm mục IV (Hướng dẫn chấm) và mục V (Rubric khổ ngang)
-                    </div>
-                  </div>
-                </button>
-              </div>
-            )}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -706,6 +1070,7 @@ export default function App() {
               {leftMode === 'generate' && (
                 <GeneratorPanel
                   exam={exam}
+                  pipelineState={pipelineState}
                   isGenerating={isGenerating}
                   errorMessage={errorMessage}
                   topicHint={topicHint}
@@ -717,6 +1082,7 @@ export default function App() {
                   onChangeCustomPassage={setCustomPassage}
                   onChangeCustomPassageSource={setCustomPassageSource}
                   onGenerate={handleGenerate}
+                  onRetryAndContinue={handleRetryAndContinue}
                   onSyncAdminFields={(patch) => setExam((prev) => ({ ...prev, ...patch }))}
                   onSyncSelectionSpec={handleSyncSelectionSpec}
                 />
@@ -737,6 +1103,8 @@ export default function App() {
                   savedExams={savedExams}
                   onSaveCurrent={handleSaveCurrent}
                   onLoadExam={(loaded) => {
+                    clearPipelineState();
+                    setPipelineState(null);
                     setExam(loaded);
                     showToast(`Đã mở ${loaded.examCode || 'đề thi'}.`);
                   }}
@@ -750,6 +1118,8 @@ export default function App() {
                     const merged = importExamsToStorage(incoming);
                     setSavedExams(merged);
                     if (incoming[0]) {
+                      clearPipelineState();
+                      setPipelineState(null);
                       setExam(incoming[0]);
                     }
                     showToast(`Đã nhập và lưu trữ ${incoming.length} bộ đề vào Kho.`);
@@ -834,6 +1204,14 @@ export default function App() {
             </div>
           </div>
 
+          {/* 5-Stage Sequential Pipeline Tracker (I → II → III → IV → V) */}
+          <PipelineTracker
+            pipelineState={pipelineState}
+            isGenerating={isGenerating}
+            onRetryAndContinue={handleRetryAndContinue}
+            onJumpToSection={handleNavJump}
+          />
+
           {/* Real-time 9-Criteria Compliance Bar */}
           <QualityCheckBar report={validationReport} />
 
@@ -844,7 +1222,7 @@ export default function App() {
               <span>
                 {generationStage ||
                   (isGenerating
-                    ? 'Hệ thống đang tuyển chọn ngữ liệu ngoài SGK và biên soạn trọn bộ 5 phần (Ma trận, Đặc tả, Đề kiểm tra, Đáp án, Rubric)...'
+                    ? 'Hệ thống đang thực thi tuần tự 5 luồng (I. Ma trận → II. Đặc tả → III. Đề kiểm tra → IV. Đáp án → V. Rubric) và lưu trữ từng luồng...'
                     : 'Đang biên soạn lại nội dung mục được chọn theo đúng khung chuẩn Bộ GD&ĐT...')}
               </span>
             </div>

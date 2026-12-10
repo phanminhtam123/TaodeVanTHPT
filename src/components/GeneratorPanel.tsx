@@ -1,16 +1,27 @@
 import React, { useMemo, useState } from 'react';
-import { Loader2, Wand2, ChevronDown, ChevronUp, CheckCircle2, AlertTriangle } from 'lucide-react';
+import {
+  Loader2,
+  Wand2,
+  ChevronDown,
+  ChevronUp,
+  CheckCircle2,
+  AlertTriangle,
+  RotateCcw,
+} from 'lucide-react';
 import {
   ExamDocument,
+  ExamPipelineState,
   GenerateExamRequest,
   GradeLevel,
+  PipelineStageId,
   WritingPairing,
 } from '../types/exam';
 import { getGenresByGrade } from '../data/knttTemplates';
-import { countVietnameseWords } from '../utils/wordCount';
+import { PIPELINE_STAGE_ORDER, countVietnameseWords } from '../utils/wordCount';
 
 interface GeneratorPanelProps {
   exam: ExamDocument;
+  pipelineState: ExamPipelineState | null;
   isGenerating: boolean;
   errorMessage: string | null;
   topicHint: string;
@@ -22,12 +33,14 @@ interface GeneratorPanelProps {
   onChangeCustomPassage: (val: string) => void;
   onChangeCustomPassageSource: (val: string) => void;
   onGenerate: (req: GenerateExamRequest) => Promise<void>;
+  onRetryAndContinue: (startFromStage: PipelineStageId) => Promise<void>;
   onSyncAdminFields: (patch: Partial<ExamDocument>) => void;
   onSyncSelectionSpec: (grade: GradeLevel, genreId: string, pairing: WritingPairing) => void;
 }
 
 export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
   exam,
+  pipelineState,
   isGenerating,
   errorMessage,
   topicHint,
@@ -39,6 +52,7 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
   onChangeCustomPassage,
   onChangeCustomPassageSource,
   onGenerate,
+  onRetryAndContinue,
   onSyncAdminFields,
   onSyncSelectionSpec,
 }) => {
@@ -59,6 +73,17 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
     showCustomPassage &&
     customPassage.trim().length > 0 &&
     (customPassageWords < 50 || customPassageWords > 1300);
+
+  const resumeStageId: PipelineStageId | null = useMemo(() => {
+    if (!pipelineState || !pipelineState.isActive || pipelineState.isCompletedAll) return null;
+    for (const id of PIPELINE_STAGE_ORDER) {
+      const st = pipelineState.stages[id];
+      if (st && (st.status === 'error' || st.status === 'pending')) {
+        return id;
+      }
+    }
+    return null;
+  }, [pipelineState]);
 
   const handleGradeChange = (nextGrade: GradeLevel) => {
     const nextGenres = getGenresByGrade(nextGrade);
@@ -354,7 +379,7 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
             ) : (
               <CheckCircle2 className="h-3.5 w-3.5 text-[#15803D]" />
             )}
-            <span>Kiểm tra cấu trúc trước khi tạo đề</span>
+            <span>Quy trình 5 luồng bắt buộc (I → V)</span>
           </span>
           {showPreCheckDetails ? (
             <ChevronUp className="h-3.5 w-3.5 text-[#64748B]" />
@@ -364,9 +389,36 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
         </button>
 
         <div className="mt-1.5 text-[11px] leading-relaxed text-[#475569]">
-          5 câu Đọc hiểu (4,0đ: 2 NB · 2 TH · 1 VD) + 2 câu Viết (6,0đ: 200 chữ & 600 chữ) + Đáp
-          án & Rubric 4 mức.
+          Luồng I (Ma trận) → Luồng II (Đặc tả) → Luồng III (Đề kiểm tra) → Luồng IV (Đáp án) →
+          Luồng V (Rubric). Tự động lưu trữ từng luồng khi thành công.
         </div>
+
+        {pipelineState && pipelineState.isActive && (
+          <div className="mt-2.5 grid grid-cols-5 gap-1">
+            {PIPELINE_STAGE_ORDER.map((id) => {
+              const st = pipelineState.stages[id];
+              const isDone = st.status === 'completed';
+              const isRun = st.status === 'running';
+              const isErr = st.status === 'error';
+              return (
+                <div
+                  key={id}
+                  className={`rounded-md border px-1.5 py-1 text-center text-[11px] font-semibold ${
+                    isDone
+                      ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
+                      : isRun
+                        ? 'border-[#9B1C2E] bg-[#FDF6F7] text-[#9B1C2E]'
+                        : isErr
+                          ? 'border-[#F5C2C7] bg-[#FDF2F2] text-[#B91C1C]'
+                          : 'border-[#E2E6EC] bg-white text-[#64748B]'
+                  }`}
+                >
+                  {id} {isDone ? '✓' : isRun ? '…' : isErr ? '!' : ''}
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         {showPreCheckDetails && (
           <div className="mt-2.5 space-y-1.5 border-t border-[#E2E6EC] pt-2 text-[11px] text-[#334155]">
@@ -391,9 +443,9 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
               .
             </div>
             <div>
-              <span className="font-semibold">• Kiểm duyệt tự động:</span> Chuẩn hóa động từ nhận
-              thức, giới hạn ≤ 1300 chữ, điền đầy đủ 27 tiểu mục đáp án và Rubric, xóa sạch dấu
-              “…”.
+              <span className="font-semibold">• Bảo toàn từng luồng:</span> Nếu luồng nào bị lỗi kết
+              nối, các luồng hoàn thành trước đó vẫn được lưu nguyên vẹn; bấm "Tạo lại & Tiếp tục" để
+              chạy tiếp tới Luồng V.
             </div>
           </div>
         )}
@@ -409,6 +461,18 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
         </div>
       )}
 
+      {/* Resume / Retry Button when a pipeline stage failed or was paused */}
+      {!isGenerating && resumeStageId && (
+        <button
+          type="button"
+          onClick={() => onRetryAndContinue(resumeStageId)}
+          className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#161C24] px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#2C3644]"
+        >
+          <RotateCcw className="h-4 w-4" />
+          <span>Tạo lại Luồng {resumeStageId} & Tiếp tục đến V</span>
+        </button>
+      )}
+
       {/* Primary Action */}
       <button
         type="submit"
@@ -418,12 +482,18 @@ export const GeneratorPanel: React.FC<GeneratorPanelProps> = ({
         {isGenerating ? (
           <>
             <Loader2 className="h-4 w-4 animate-spin" />
-            <span>Đang kiểm duyệt & biên soạn I–V...</span>
+            <span>
+              Đang chạy Luồng {pipelineState?.currentStageId || 'I'} → V...
+            </span>
           </>
         ) : (
           <>
             <Wand2 className="h-4 w-4" />
-            <span>Tạo đề hoàn chỉnh chuẩn Bộ GD&ĐT</span>
+            <span>
+              {resumeStageId
+                ? 'Tạo lại mới từ đầu (Luồng I → V)'
+                : 'Tạo đề theo luồng I → V chuẩn Bộ GD&ĐT'}
+            </span>
           </>
         )}
       </button>

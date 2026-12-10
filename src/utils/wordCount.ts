@@ -1,5 +1,11 @@
 import { saveAs } from 'file-saver';
-import { ExamDocument } from '../types/exam';
+import {
+  ExamDocument,
+  ExamPipelineState,
+  GenerateExamRequest,
+  PipelineStageId,
+  PipelineStageInfo,
+} from '../types/exam';
 
 export function countVietnameseWords(paragraphs: string[]): number {
   const joined = paragraphs.join(' ').trim();
@@ -9,6 +15,192 @@ export function countVietnameseWords(paragraphs: string[]): number {
 
 const STORAGE_KEY = 'vande_kntt_saved_exams_v1';
 const ACTIVE_DRAFT_KEY = 'vande_kntt_active_draft_v1';
+const GENERATED_COUNTER_KEY = 'vande_kntt_generated_exam_counter_v1';
+const PIPELINE_STATE_KEY = 'vande_kntt_pipeline_state_v1';
+
+export const PIPELINE_STAGE_ORDER: PipelineStageId[] = ['I', 'II', 'III', 'IV', 'V'];
+
+export function createInitialStages(): Record<PipelineStageId, PipelineStageInfo> {
+  return {
+    I: {
+      id: 'I',
+      roman: 'I',
+      title: 'Luồng I: Ma trận đề kiểm tra',
+      description: 'Thiết lập khung 7 câu hỏi · 3 cấp độ tư duy (NB 22,5% · TH 35% · VD 42,5%)',
+      sectionView: 'matrix',
+      status: 'pending',
+    },
+    II: {
+      id: 'II',
+      roman: 'II',
+      title: 'Luồng II: Bản đặc tả ma trận',
+      description: 'Đồng bộ chỉ báo đọc hiểu ngoài SGK (KNTT) & yêu cầu cần đạt phần Viết',
+      sectionView: 'spec',
+      status: 'pending',
+    },
+    III: {
+      id: 'III',
+      roman: 'III',
+      title: 'Luồng III: Đề kiểm tra (Đọc hiểu & Viết)',
+      description: 'Tuyển chọn ngữ liệu ≤ 1300 chữ, biên soạn 5 câu Đọc hiểu & 2 câu Viết',
+      sectionView: 'exam',
+      status: 'pending',
+    },
+    IV: {
+      id: 'IV',
+      roman: 'IV',
+      title: 'Luồng IV: Đáp án và Hướng dẫn chấm',
+      description: 'Biên soạn đáp án 5 câu Đọc hiểu, Câu 1 Viết (Ý 1–2) & Câu 2 Viết (27 tiểu mục)',
+      sectionView: 'answers',
+      status: 'pending',
+    },
+    V: {
+      id: 'V',
+      roman: 'V',
+      title: 'Luồng V: Rubric chấm điểm phần Viết',
+      description: 'Cụ thể hóa 4 mức điểm Rubric Câu 1 & Câu 2 khớp Đáp án và hoàn tất hồ sơ',
+      sectionView: 'rubric',
+      status: 'pending',
+    },
+  };
+}
+
+export function createInitialPipelineState(
+  req: GenerateExamRequest,
+  baseExam: ExamDocument
+): ExamPipelineState {
+  return {
+    isActive: true,
+    isCompletedAll: false,
+    currentStageId: 'I',
+    failedStageId: null,
+    request: req,
+    assignedExamCode: req.examCode,
+    stages: createInitialStages(),
+    partialExam: sanitizeExamDocument({
+      ...baseExam,
+      id: `exam-${Date.now()}`,
+      updatedAt: new Date().toISOString(),
+    }),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function savePipelineState(state: ExamPipelineState): void {
+  try {
+    const normalized: ExamPipelineState = {
+      ...state,
+      partialExam: sanitizeExamDocument(state.partialExam),
+      updatedAt: new Date().toISOString(),
+    };
+    localStorage.setItem(PIPELINE_STATE_KEY, JSON.stringify(normalized));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadPipelineState(): ExamPipelineState | null {
+  try {
+    const raw = localStorage.getItem(PIPELINE_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ExamPipelineState;
+    if (!parsed || typeof parsed !== 'object' || !parsed.stages || !parsed.partialExam) {
+      return null;
+    }
+
+    // If the browser reloaded while a stage was 'running', mark that stage as 'error' so the user can resume it
+    let recoveredFailedStage: PipelineStageId | null = parsed.failedStageId;
+    const updatedStages = { ...parsed.stages };
+    for (const id of PIPELINE_STAGE_ORDER) {
+      const st = updatedStages[id];
+      if (st && st.status === 'running') {
+        updatedStages[id] = {
+          ...st,
+          status: 'error',
+          error:
+            'Quá trình tạo luồng này bị ngắt quãng do tải lại trang hoặc mất kết nối. Bấm "Tạo lại & Tiếp tục" để chạy tiếp.',
+        };
+        recoveredFailedStage = id;
+      }
+    }
+
+    return {
+      ...parsed,
+      currentStageId: null,
+      failedStageId: recoveredFailedStage,
+      stages: updatedStages,
+      partialExam: sanitizeExamDocument(parsed.partialExam),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearPipelineState(): void {
+  try {
+    localStorage.removeItem(PIPELINE_STATE_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function extractExamNumber(examCode: string | undefined | null): number | null {
+  if (!examCode) return null;
+  const match = examCode.trim().match(/(\d+)\s*$/);
+  if (match) {
+    const n = Number(match[1]);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  const anyMatch = examCode.trim().match(/(\d+)/);
+  if (anyMatch) {
+    const n = Number(anyMatch[1]);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+export function isAutoOrSampleExamCode(examCode: string | undefined | null): boolean {
+  const trimmed = (examCode || '').trim();
+  if (!trimmed) return true;
+  if (/^đề\s*54$/i.test(trimmed) || /^de\s*54$/i.test(trimmed)) return true;
+  return /^(?:đề|de)\s*(?:số|so)\s*\d+$/i.test(trimmed);
+}
+
+export function commitNextGeneratedExamNumber(): number {
+  let stored = 0;
+  try {
+    const raw = localStorage.getItem(GENERATED_COUNTER_KEY);
+    if (raw) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        stored = parsed;
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+
+  let maxSavedAuto = 0;
+  const saved = loadSavedExams();
+  for (const item of saved) {
+    const code = (item.examCode || '').trim();
+    const match = code.match(/^(?:đề|de)\s*(?:số|so)\s*(\d+)$/i);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxSavedAuto) {
+        maxSavedAuto = n;
+      }
+    }
+  }
+
+  const next = Math.max(stored, maxSavedAuto) + 1;
+  try {
+    localStorage.setItem(GENERATED_COUNTER_KEY, String(next));
+  } catch {
+    // Ignore storage write errors
+  }
+  return next;
+}
 
 export function dedupeWritingPrompt(rawPrompt: string, kind: 'paragraph' | 'essay'): string {
   const isPara = kind === 'paragraph';

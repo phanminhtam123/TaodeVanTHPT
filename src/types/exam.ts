@@ -149,3 +149,30 @@ export interface GenerateExamRequest {
 export type RegenerateTarget = 'reading' | 'writing1' | 'writing2';
 
 export type DocSectionView = 'all' | 'matrix' | 'spec' | 'exam' | 'answers' | 'rubric';
+
+export type PipelineStageId = 'I' | 'II' | 'III' | 'IV' | 'V';
+
+export type PipelineStageStatus = 'pending' | 'running' | 'completed' | 'error';
+
+export interface PipelineStageInfo {
+  id: PipelineStageId;
+  roman: 'I' | 'II' | 'III' | 'IV' | 'V';
+  title: string;
+  description: string;
+  sectionView: Exclude<DocSectionView, 'all'>;
+  status: PipelineStageStatus;
+  savedAt?: string;
+  error?: string;
+}
+
+export interface ExamPipelineState {
+  isActive: boolean;
+  isCompletedAll: boolean;
+  currentStageId: PipelineStageId | null;
+  failedStageId: PipelineStageId | null;
+  request: GenerateExamRequest;
+  assignedExamCode: string;
+  stages: Record<PipelineStageId, PipelineStageInfo>;
+  partialExam: ExamDocument;
+  updatedAt: string;
+}
